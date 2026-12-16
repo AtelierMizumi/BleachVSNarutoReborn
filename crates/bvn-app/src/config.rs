@@ -1,9 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use bvn_protocol::{DEFAULT_INPUT_DELAY, MAX_INPUT_DELAY, MIN_INPUT_DELAY};
-use bvn_runtime::KeyBindingSet;
+use bvn_runtime::{KeyBindingSet, RenderQuality};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+pub const DEFAULT_JPEG_QUALITY: u8 = 82;
+pub const MIN_JPEG_QUALITY: u8 = 50;
+pub const MAX_JPEG_QUALITY: u8 = 95;
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -19,16 +23,24 @@ pub enum ConfigError {
 pub struct AppConfig {
     #[serde(default = "default_input_delay")]
     pub input_delay: u8,
+    #[serde(default = "default_jpeg_quality")]
+    pub jpeg_quality: u8,
     #[serde(default = "KeyBindingSet::default_p1")]
     pub p1_bindings: KeyBindingSet,
     #[serde(default = "KeyBindingSet::default_p2")]
     pub p2_bindings: KeyBindingSet,
     #[serde(default = "default_show_hud")]
     pub show_hud: bool,
+    #[serde(default)]
+    pub render_quality: RenderQuality,
 }
 
 const fn default_input_delay() -> u8 {
     DEFAULT_INPUT_DELAY
+}
+
+const fn default_jpeg_quality() -> u8 {
+    DEFAULT_JPEG_QUALITY
 }
 
 const fn default_show_hud() -> bool {
@@ -39,9 +51,11 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             input_delay: DEFAULT_INPUT_DELAY,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
             p1_bindings: KeyBindingSet::default_p1(),
             p2_bindings: KeyBindingSet::default_p2(),
             show_hud: true,
+            render_quality: RenderQuality::default(),
         }
     }
 }
@@ -49,6 +63,7 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn clamp(&mut self) {
         self.input_delay = self.input_delay.clamp(MIN_INPUT_DELAY, MAX_INPUT_DELAY);
+        self.jpeg_quality = self.jpeg_quality.clamp(MIN_JPEG_QUALITY, MAX_JPEG_QUALITY);
     }
 
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {

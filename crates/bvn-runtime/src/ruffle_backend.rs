@@ -33,35 +33,117 @@ use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::descriptors::Descriptors;
-use ruffle_render_wgpu::target::{RenderTarget, TextureTarget, TextureTargetFrame};
+use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
+use ruffle_render_wgpu::utils::{BufferDimensions, capture_image};
 use ruffle_render_wgpu::wgpu;
+use serde::{Deserialize, Serialize};
 
 use crate::input::{InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey};
 use crate::{GameRuntime, RuntimeError, RuntimeMode};
 
 const FIXED_FRAME_MS: f64 = 1000.0 / 60.0;
 
-type SharedTexture = Arc<Mutex<(wgpu::Texture, u32, u32)>>;
+/// Flash vector/filter rendering quality exposed cleanly outside Ruffle types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RenderQuality {
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl RenderQuality {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Medium, Self::High];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+        }
+    }
+
+    pub const fn to_stage_quality(self) -> StageQuality {
+        match self {
+            Self::Low => StageQuality::Low,
+            Self::Medium => StageQuality::Medium,
+            Self::High => StageQuality::High,
+        }
+    }
+}
+
+type SharedTexture = Arc<Mutex<(wgpu::Texture, u32, u32, u64)>>;
+pub type FrameCaptureSender = crossbeam_channel::Sender<(Vec<u8>, u16, u16)>;
+type SharedCaptureSlot = Arc<Mutex<Option<FrameCaptureSender>>>;
+
+#[derive(Debug)]
+struct SharedTextureFrame(wgpu::TextureView);
+
+impl RenderTargetFrame for SharedTextureFrame {
+    fn view(&self) -> &wgpu::TextureView {
+        &self.0
+    }
+
+    fn into_view(self) -> wgpu::TextureView {
+        self.0
+    }
+}
 
 #[derive(Debug)]
 struct SharedTextureTarget {
-    inner: TextureTarget,
+    texture: wgpu::Texture,
+    size: wgpu::Extent3d,
+    format: wgpu::TextureFormat,
     shared: SharedTexture,
+    capture_tx: SharedCaptureSlot,
+    readback: Mutex<Option<(wgpu::Buffer, BufferDimensions)>>,
 }
 
 impl SharedTextureTarget {
-    fn new(device: &wgpu::Device, size: (u32, u32)) -> Result<(Self, SharedTexture), RuntimeError> {
-        let target = TextureTarget::new(device, size)
-            .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
+    fn create_texture(device: &wgpu::Device, width: u32, height: u32) -> (wgpu::Texture, wgpu::Extent3d) {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let size = wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        };
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bvn-stage-texture"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            view_formats: &[format],
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+        });
+        (texture, size)
+    }
+
+    fn new(
+        device: &wgpu::Device,
+        size: (u32, u32),
+        capture_tx: SharedCaptureSlot,
+        initial_gen: u64,
+    ) -> Result<(Self, SharedTexture), RuntimeError> {
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let (texture, extent) = Self::create_texture(device, size.0, size.1);
         let shared = Arc::new(Mutex::new((
-            target.texture.clone(),
-            target.width(),
-            target.height(),
+            texture.clone(),
+            extent.width,
+            extent.height,
+            initial_gen,
         )));
         Ok((
             Self {
-                inner: target,
+                texture,
+                size: extent,
+                format,
                 shared: Arc::clone(&shared),
+                capture_tx,
+                readback: Mutex::new(None),
             },
             shared,
         ))
@@ -69,33 +151,37 @@ impl SharedTextureTarget {
 }
 
 impl RenderTarget for SharedTextureTarget {
-    type Frame = TextureTargetFrame;
+    type Frame = SharedTextureFrame;
 
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        self.inner.resize(device, width, height);
+        let (texture, extent) = Self::create_texture(device, width, height);
+        self.texture = texture.clone();
+        self.size = extent;
+        if let Ok(mut rb) = self.readback.lock() {
+            *rb = None;
+        }
         if let Ok(mut guard) = self.shared.lock() {
-            *guard = (
-                self.inner.texture.clone(),
-                self.inner.width(),
-                self.inner.height(),
-            );
+            let next_gen = guard.3.wrapping_add(1).max(1);
+            *guard = (texture, extent.width, extent.height, next_gen);
         }
     }
 
     fn format(&self) -> wgpu::TextureFormat {
-        self.inner.format()
+        self.format
     }
 
     fn width(&self) -> u32 {
-        self.inner.width()
+        self.size.width
     }
 
     fn height(&self) -> u32 {
-        self.inner.height()
+        self.size.height
     }
 
     fn get_next_texture(&mut self) -> Option<Self::Frame> {
-        self.inner.get_next_texture()
+        Some(SharedTextureFrame(
+            self.texture.create_view(&wgpu::TextureViewDescriptor::default()),
+        ))
     }
 
     fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
@@ -103,9 +189,69 @@ impl RenderTarget for SharedTextureTarget {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         command_buffers: I,
-        frame: Self::Frame,
+        _frame: Self::Frame,
     ) -> wgpu::SubmissionIndex {
-        self.inner.submit(device, queue, command_buffers, frame)
+        let maybe_tx = self
+            .capture_tx
+            .try_lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(tx) = maybe_tx.filter(|tx| !tx.is_full()) else {
+            // Fast path (Offline or when capture channel is full): zero readback copy or GPU stall.
+            return queue.submit(command_buffers);
+        };
+
+        let w = self.size.width;
+        let h = self.size.height;
+        if let Ok(mut rb_guard) = self.readback.lock() {
+            let needs_alloc = rb_guard
+                .as_ref()
+                .is_none_or(|(_, d)| d.width != w as usize || d.height != h as usize);
+            if needs_alloc {
+                let dims = BufferDimensions::new(w as usize, h as usize, self.format);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bvn-stream-readback"),
+                    size: dims.size(),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                *rb_guard = Some((buffer, dims));
+            }
+            if let Some((buffer, dims)) = rb_guard.as_ref() {
+                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("bvn-stream-copy"),
+                });
+                encoder.copy_texture_to_buffer(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyBufferInfo {
+                        buffer,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(dims.padded_bytes_per_row),
+                            rows_per_image: None,
+                        },
+                    },
+                    self.size,
+                );
+                let index = queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())));
+                let rgba = capture_image(device, buffer, dims, Some(index.clone()), |mapped, _| {
+                    let mut bytes = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
+                    for chunk in mapped.chunks(dims.padded_bytes_per_row as usize) {
+                        bytes.extend_from_slice(&chunk[..dims.unpadded_bytes_per_row]);
+                    }
+                    bytes
+                });
+                let _ = tx.try_send((rgba, w as u16, h as u16));
+                return index;
+            }
+        }
+
+        queue.submit(command_buffers)
     }
 }
 
@@ -359,6 +505,7 @@ enum BackendKind {
     Wgpu {
         descriptors: Arc<Descriptors>,
         shared_target: SharedTexture,
+        capture_tx: SharedCaptureSlot,
         audio_factory: Box<dyn Fn() -> Box<dyn AudioBackend> + Send>,
     },
 }
@@ -368,12 +515,14 @@ enum BackendKind {
 pub struct RuffleRuntime {
     viewport_w: u32,
     viewport_h: u32,
+    quality: RenderQuality,
     backend_kind: BackendKind,
     player: Option<Arc<Mutex<Player>>>,
     swf_bytes: Option<Vec<u8>>,
     remapper: InputRemapper,
     last_digest: Arc<AtomicU64>,
     digest_tick: AtomicU64,
+    rendered_once: bool,
     tick_count: u64,
     offline_storage_dir: Option<PathBuf>,
 }
@@ -383,12 +532,14 @@ impl RuffleRuntime {
         Self {
             viewport_w: viewport_w.max(1),
             viewport_h: viewport_h.max(1),
+            quality: RenderQuality::High,
             backend_kind: BackendKind::Headless,
             player: None,
             swf_bytes: None,
             remapper: InputRemapper::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2()),
             last_digest: Arc::new(AtomicU64::new(0)),
             digest_tick: AtomicU64::new(u64::MAX),
+            rendered_once: false,
             tick_count: 0,
             offline_storage_dir: None,
         }
@@ -406,13 +557,17 @@ impl RuffleRuntime {
     {
         let w = viewport_w.max(1);
         let h = viewport_h.max(1);
-        let (_, shared_target) = SharedTextureTarget::new(&descriptors.device, (w, h))?;
+        let capture_tx: SharedCaptureSlot = Arc::new(Mutex::new(None));
+        let (_, shared_target) =
+            SharedTextureTarget::new(&descriptors.device, (w, h), Arc::clone(&capture_tx), 1)?;
         Ok(Self {
             viewport_w: w,
             viewport_h: h,
+            quality: RenderQuality::High,
             backend_kind: BackendKind::Wgpu {
                 descriptors,
                 shared_target,
+                capture_tx,
                 audio_factory: Box::new(audio_factory),
             },
             player: None,
@@ -420,6 +575,7 @@ impl RuffleRuntime {
             remapper: InputRemapper::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2()),
             last_digest: Arc::new(AtomicU64::new(0)),
             digest_tick: AtomicU64::new(u64::MAX),
+            rendered_once: false,
             tick_count: 0,
             offline_storage_dir,
         })
@@ -427,6 +583,15 @@ impl RuffleRuntime {
 
     pub fn set_bindings(&mut self, p1: KeyBindingSet, p2: KeyBindingSet) {
         self.remapper.update_bindings(p1, p2);
+    }
+
+    pub fn set_quality(&mut self, quality: RenderQuality) {
+        self.quality = quality;
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.set_quality(quality.to_stage_quality());
+        }
     }
 
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
@@ -445,22 +610,36 @@ impl RuffleRuntime {
         }
     }
 
-    pub fn render_frame(&mut self) {
-        if self.tick_count > 0 && self.digest_tick.load(Ordering::Relaxed) == self.tick_count {
-            return;
+    /// Renders a Ruffle frame only on initial display or when Flash invalidated the stage
+    /// (`player.needs_render()`). Returns `true` if a new frame was rendered.
+    pub fn render_frame(&mut self) -> bool {
+        let Some(player) = &self.player else {
+            return false;
+        };
+        let Ok(mut guard) = player.lock() else {
+            return false;
+        };
+        if self.rendered_once && !guard.needs_render() {
+            return false;
         }
-        if let Some(player) = &self.player
-            && let Ok(mut guard) = player.lock()
-        {
-            guard.render();
-            self.digest_tick.store(self.tick_count, Ordering::Relaxed);
-        }
+        guard.render();
+        self.rendered_once = true;
+        self.digest_tick.store(self.tick_count, Ordering::Relaxed);
+        true
     }
 
-    pub fn wgpu_texture(&self) -> Option<(wgpu::Texture, u32, u32)> {
+    pub fn wgpu_texture(&self) -> Option<(wgpu::Texture, u32, u32, u64)> {
         match &self.backend_kind {
             BackendKind::Wgpu { shared_target, .. } => shared_target.lock().ok().map(|g| g.clone()),
             BackendKind::Headless => None,
+        }
+    }
+
+    pub fn enable_frame_capture(&self, tx: Option<FrameCaptureSender>) {
+        if let BackendKind::Wgpu { capture_tx, .. } = &self.backend_kind
+            && let Ok(mut guard) = capture_tx.lock()
+        {
+            *guard = tx;
         }
     }
 
@@ -470,6 +649,17 @@ impl RuffleRuntime {
 
     pub fn tick_count(&self) -> u64 {
         self.tick_count
+    }
+
+    pub fn raw_frame_digest(&self) -> u64 {
+        if self.digest_tick.load(Ordering::Relaxed) != self.tick_count
+            && let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.render();
+            self.digest_tick.store(self.tick_count, Ordering::Relaxed);
+        }
+        self.last_digest.load(Ordering::Relaxed)
     }
 
     pub fn send_raw_key(&mut self, key: LogicalKey, pressed: bool) {
@@ -521,9 +711,11 @@ impl RuffleRuntime {
         let mut builder = PlayerBuilder::new()
             .with_movie(movie)
             .with_viewport_dimensions(self.viewport_w, self.viewport_h, 1.0)
-            .with_quality(StageQuality::High)
+            .with_quality(self.quality.to_stage_quality())
             .with_letterbox(Letterbox::On)
-            .with_default_font(true);
+            .with_default_font(true)
+            .with_autoplay(true)
+            .with_max_execution_duration(std::time::Duration::MAX);
 
         match &self.backend_kind {
             BackendKind::Headless => {
@@ -540,11 +732,18 @@ impl RuffleRuntime {
             BackendKind::Wgpu {
                 descriptors,
                 shared_target,
+                capture_tx,
                 audio_factory,
             } => {
+                let next_gen = shared_target
+                    .lock()
+                    .map(|g| g.3.wrapping_add(1).max(1))
+                    .unwrap_or(1);
                 let (target, new_shared) = SharedTextureTarget::new(
                     &descriptors.device,
                     (self.viewport_w, self.viewport_h),
+                    Arc::clone(capture_tx),
+                    next_gen,
                 )?;
                 if let Ok(mut guard) = shared_target.lock()
                     && let Ok(src) = new_shared.lock()
@@ -552,14 +751,17 @@ impl RuffleRuntime {
                     *guard = src.clone();
                 }
                 let target_with_shared = SharedTextureTarget {
-                    inner: target.inner,
+                    texture: target.texture,
+                    size: target.size,
+                    format: target.format,
                     shared: Arc::clone(shared_target),
+                    capture_tx: Arc::clone(capture_tx),
+                    readback: Mutex::new(None),
                 };
                 let wgpu_backend = WgpuRenderBackend::new(Arc::clone(descriptors), target_with_shared)
                     .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
-                let renderer = DigestingRenderer::new(wgpu_backend, Arc::clone(&self.last_digest));
                 builder = builder
-                    .with_renderer(renderer)
+                    .with_renderer(wgpu_backend)
                     .with_boxed_audio(audio_factory());
             }
         }
@@ -587,6 +789,7 @@ impl RuffleRuntime {
         self.tick_count = 0;
         self.last_digest.store(0, Ordering::Relaxed);
         self.digest_tick.store(u64::MAX, Ordering::Relaxed);
+        self.rendered_once = false;
         let _ = self.remapper.release_all();
         Ok(())
     }
@@ -644,20 +847,20 @@ impl GameRuntime for RuffleRuntime {
     }
 
     fn state_digest(&self) -> u64 {
-        if self.digest_tick.load(Ordering::Relaxed) != self.tick_count
-            && let Some(player) = &self.player
-            && let Ok(mut guard) = player.lock()
-        {
-            guard.render();
-            self.digest_tick.store(self.tick_count, Ordering::Relaxed);
-        }
-        let updated = self.last_digest.load(Ordering::Relaxed);
-        updated ^ self.tick_count.rotate_left(17)
+        self.raw_frame_digest() ^ self.tick_count.rotate_left(17)
     }
 
     fn release_all_inputs(&mut self) {
         let diffs = self.remapper.release_all();
         self.apply_diffs(diffs);
+    }
+
+    fn enable_frame_capture(&self, tx: Option<FrameCaptureSender>) {
+        RuffleRuntime::enable_frame_capture(self, tx);
+    }
+
+    fn set_quality(&mut self, quality: RenderQuality) {
+        RuffleRuntime::set_quality(self, quality);
     }
 }
 

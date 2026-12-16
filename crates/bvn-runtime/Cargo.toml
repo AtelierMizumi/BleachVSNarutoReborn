@@ -10,6 +10,9 @@ blake3.workspace = true
 bvn-protocol = { path = "../bvn-protocol" }
 chrono.workspace = true
 cpal.workspace = true
+crossbeam-channel.workspace = true
+jpeg-encoder.workspace = true
+zune-jpeg.workspace = true
 ruffle_core = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d", features = ["audio", "mp3", "aac", "nellymoser", "lzma", "default_compatibility_rules", "default_font"] }
 ruffle_frontend_utils = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d", features = ["cpal", "fs", "navigator"] }
 ruffle_render.workspace = true

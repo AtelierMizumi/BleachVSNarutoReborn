@@ -1,19 +1,19 @@
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use bvn_app::app::{InputState, OnlineController};
-use bvn_app::assets::{cache_swf_path, discover_swf, offline_storage_dir};
+use bvn_app::assets::{discover_swf, offline_storage_dir};
 use bvn_app::config::AppConfig;
 use bvn_app::overlay::{OverlayAction, draw_overlay};
-use bvn_runtime::{GameRuntime, LogicalKey, RuffleRuntime};
+use bvn_protocol::BvnInputMask;
+use bvn_runtime::{AudioTap, GameRuntime, LogicalKey, RuffleRuntime, TeeCpalAudioBackend};
 use clap::Parser;
 use egui::{Color32, Pos2, Rect, TextureId, Vec2};
 use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
 use ruffle_core::events::MouseButton as RuffleMouseButton;
-use ruffle_frontend_utils::backends::audio::CpalAudioBackend;
-use ruffle_render_wgpu::backend::request_adapter_and_device;
+use ruffle_render_wgpu::backend::{create_wgpu_instance, request_adapter_and_device};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -23,8 +23,8 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 const FIXED_DT: Duration = Duration::from_nanos(16_666_667);
-const STAGE_W: u32 = 960;
-const STAGE_H: u32 = 720;
+const STAGE_W: u32 = 800;
+const STAGE_H: u32 = 600;
 
 #[derive(Debug, Parser)]
 #[command(name = "bvn-reborn", about = "Bleach vs Naruto 3.3 Native Rust + P2P")]
@@ -32,6 +32,12 @@ struct CliArgs {
     /// Path to Bleach vs Naruto 3.3 game.swf
     #[arg(long)]
     swf: Option<PathBuf>,
+    /// Log FPS, tick/render ms, and RSS memory every 2 seconds
+    #[arg(long)]
+    perf_log: bool,
+    /// Enable verbose app/runtime/network debug logs (implies --perf-log)
+    #[arg(long)]
+    debug: bool,
 }
 
 struct GpuState {
@@ -42,20 +48,35 @@ struct GpuState {
     egui_ctx: egui::Context,
     egui_winit: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
-    game_texture_id: Option<TextureId>,
+    local_texture_id: Option<TextureId>,
+    local_texture_gen: u64,
+    remote_texture: Option<(wgpu::Texture, u16, u16, TextureId)>,
     last_stage_rect: Rect,
 }
 
 struct AppRunner {
     tokio_rt: tokio::runtime::Runtime,
     cli_swf: Option<PathBuf>,
+    perf_log: bool,
     config: AppConfig,
     input: InputState,
     gpu: Option<GpuState>,
     controller: Option<OnlineController<RuffleRuntime>>,
+    pending_mouse_pos: Option<(f64, f64)>,
     start_instant: Instant,
     last_tick: Instant,
     accumulator: Duration,
+    perf_window_start: Instant,
+    last_perf_log: Instant,
+    last_anomaly_log: Instant,
+    perf_frames: u32,
+    perf_swf_renders: u32,
+    accum_tick_ms: f64,
+    accum_swf_render_ms: f64,
+    accum_egui_present_ms: f64,
+    last_tick_ms: f64,
+    max_frame_ms: f64,
+    rss_high_water_mb: u32,
 }
 
 impl AppRunner {
@@ -70,13 +91,26 @@ impl AppRunner {
         Ok(Self {
             tokio_rt,
             cli_swf: cli.swf,
+            perf_log: cli.perf_log || cli.debug,
             config,
             input,
             gpu: None,
             controller: None,
+            pending_mouse_pos: None,
             start_instant: now,
             last_tick: now,
             accumulator: Duration::ZERO,
+            perf_window_start: now,
+            last_perf_log: now,
+            last_anomaly_log: now,
+            perf_frames: 0,
+            perf_swf_renders: 0,
+            accum_tick_ms: 0.0,
+            accum_swf_render_ms: 0.0,
+            accum_egui_present_ms: 0.0,
+            last_tick_ms: 0.0,
+            max_frame_ms: 0.0,
+            rss_high_water_mb: 0,
         })
     }
 
@@ -87,9 +121,11 @@ impl AppRunner {
         let window = Arc::new(event_loop.create_window(attrs)?);
         let size = window.inner_size();
 
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
-            Box::new(event_loop.owned_display_handle()),
-        ));
+        let instance = create_wgpu_instance(
+            wgpu::Backends::all(),
+            wgpu::BackendOptions::default(),
+            Some(Box::new(event_loop.owned_display_handle())),
+        );
         let surface = instance.create_surface(Arc::clone(&window))?;
         let (adapter, device, queue) = self
             .tokio_rt
@@ -126,6 +162,19 @@ impl AppRunner {
         };
         surface.configure(&device, &surface_config);
 
+        let adapter_info = adapter.get_info();
+        tracing::info!(
+            gpu = %adapter_info.name,
+            backend = ?adapter_info.backend,
+            device_type = ?adapter_info.device_type,
+            driver = %adapter_info.driver,
+            driver_info = %adapter_info.driver_info,
+            surface_format = ?surface_format,
+            present_mode = ?surface_config.present_mode,
+            scale_factor = window.scale_factor(),
+            "graphics initialized"
+        );
+
         let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
         let egui_ctx = egui::Context::default();
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -151,12 +200,15 @@ impl AppRunner {
             },
         );
 
+        let audio_tap: AudioTap = Arc::new(Mutex::new(None));
+        let audio_tap_factory = Arc::clone(&audio_tap);
+
         let runtime = RuffleRuntime::new_wgpu(
             Arc::clone(&descriptors),
             STAGE_W,
             STAGE_H,
             offline_storage_dir(),
-            || match CpalAudioBackend::new(None) {
+            move || match TeeCpalAudioBackend::new(Arc::clone(&audio_tap_factory)) {
                 Ok(audio) => Box::new(audio) as Box<dyn AudioBackend>,
                 Err(err) => {
                     tracing::warn!("audio init failed ({err}), using NullAudioBackend");
@@ -166,15 +218,13 @@ impl AppRunner {
         )?;
 
         let swf_path = discover_swf(self.cli_swf.as_deref());
-        let cache_dest = cache_swf_path().unwrap_or_else(|_| PathBuf::from("assets/game.swf"));
-
-        let controller = OnlineController::new(
+        let mut controller = OnlineController::new(
             self.tokio_rt.handle().clone(),
             runtime,
             swf_path,
-            cache_dest,
             self.config.clone(),
         );
+        controller.attach_host_audio_tap(audio_tap);
 
         self.controller = Some(controller);
         self.gpu = Some(GpuState {
@@ -185,36 +235,57 @@ impl AppRunner {
             egui_ctx,
             egui_winit,
             egui_renderer,
-            game_texture_id: None,
-            last_stage_rect: Rect::from_min_size(Pos2::ZERO, Vec2::new(STAGE_W as f32, STAGE_H as f32)),
+            local_texture_id: None,
+            local_texture_gen: 0,
+            remote_texture: None,
+            last_stage_rect: Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(STAGE_W as f32, STAGE_H as f32),
+            ),
         });
         Ok(())
     }
 
+    fn flush_pending_mouse_move(&mut self) {
+        let Some((sx, sy)) = self.pending_mouse_pos.take() else {
+            return;
+        };
+        if let Some(ctrl) = &mut self.controller
+            && !ctrl.state().menu_open
+            && !ctrl.is_guest_viewing()
+        {
+            ctrl.runtime_mut().send_mouse_move(sx, sy);
+        }
+    }
+
     fn step_simulation(&mut self) {
+        let t0 = Instant::now();
+        self.flush_pending_mouse_move();
+
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
-        self.accumulator = (self.accumulator + elapsed).min(FIXED_DT * 4);
+        self.accumulator = (self.accumulator + elapsed).min(FIXED_DT * 2);
         let now_ms = now.duration_since(self.start_instant).as_millis() as u64;
 
         let mut ticks = 0;
-        while self.accumulator >= FIXED_DT && ticks < 3 {
+        while self.accumulator >= FIXED_DT && ticks < 2 {
             self.accumulator -= FIXED_DT;
             ticks += 1;
             let Some(ctrl) = &mut self.controller else {
                 continue;
             };
             let menu_blocks_game = ctrl.state().menu_open;
-            if ctrl.is_online_match() {
+
+            if ctrl.is_guest_viewing() || ctrl.is_hosting_streaming() {
                 let local_mask = if menu_blocks_game {
-                    bvn_protocol::BvnInputMask::empty()
+                    BvnInputMask::empty()
                 } else {
                     self.input.local_p1_mask()
                 };
                 ctrl.step(local_mask, now_ms);
             } else {
-                ctrl.step(bvn_protocol::BvnInputMask::empty(), now_ms);
+                ctrl.step(BvnInputMask::empty(), now_ms);
                 if ctrl.has_swf() && !menu_blocks_game {
                     let (p1, p2) = self.input.offline_p1_p2_masks();
                     ctrl.runtime_mut().apply_player_inputs(p1, p2);
@@ -224,46 +295,137 @@ impl AppRunner {
                 }
             }
         }
+        let tick_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        self.last_tick_ms = tick_ms;
+        self.accum_tick_ms += tick_ms;
     }
 
     fn render(&mut self) {
+        let r0 = Instant::now();
         let Some(ctrl) = &mut self.controller else {
             return;
         };
-        if ctrl.has_swf() {
-            ctrl.runtime_mut().render_frame();
-        }
-        let tex_info = ctrl.runtime().wgpu_texture();
+
+        let is_guest = ctrl.is_guest_viewing();
+        let mut swf_render_ms = 0.0;
+        let mut swf_rendered = false;
+        let remote_frame = if is_guest {
+            ctrl.take_latest_remote_frame()
+        } else {
+            if ctrl.has_swf() {
+                let s0 = Instant::now();
+                if ctrl.runtime_mut().render_frame() {
+                    swf_rendered = true;
+                    swf_render_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                }
+            }
+            None
+        };
+        let local_tex_info = if is_guest {
+            None
+        } else {
+            ctrl.runtime().wgpu_texture()
+        };
         let has_swf = ctrl.has_swf();
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
 
-        if let Some((texture, _, _)) = tex_info {
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-            match gpu.game_texture_id {
-                None => {
+        let active_tex = if is_guest {
+            if let Some((rgba, w, h)) = remote_frame {
+                let needs_recreate = gpu
+                    .remote_texture
+                    .as_ref()
+                    .is_none_or(|(_, tw, th, _)| *tw != w || *th != h);
+
+                if needs_recreate {
+                    if let Some((_, _, _, old_id)) = gpu.remote_texture.take() {
+                        gpu.egui_renderer.free_texture(&old_id);
+                    }
+                    let tex = gpu.descriptors.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("bvn-remote-video-tex"),
+                        size: wgpu::Extent3d {
+                            width: w as u32,
+                            height: h as u32,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
                     let id = gpu.egui_renderer.register_native_texture(
                         &gpu.descriptors.device,
                         &view,
                         wgpu::FilterMode::Linear,
                     );
-                    gpu.game_texture_id = Some(id);
+                    gpu.remote_texture = Some((tex, w, h, id));
                 }
-                Some(id) => {
-                    gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
-                        &gpu.descriptors.device,
-                        &view,
-                        wgpu::FilterMode::Linear,
-                        id,
+
+                if let Some((tex, _, _, _)) = &gpu.remote_texture {
+                    gpu.descriptors.queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: tex,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &rgba,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(w as u32 * 4),
+                            rows_per_image: Some(h as u32),
+                        },
+                        wgpu::Extent3d {
+                            width: w as u32,
+                            height: h as u32,
+                            depth_or_array_layers: 1,
+                        },
                     );
                 }
             }
-        }
+            gpu.remote_texture
+                .as_ref()
+                .map(|(_, w, h, id)| (*id, *w as f32, *h as f32))
+        } else {
+            if let Some((texture, _, _, tex_gen)) = local_tex_info {
+                match gpu.local_texture_id {
+                    None => {
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let id = gpu.egui_renderer.register_native_texture(
+                            &gpu.descriptors.device,
+                            &view,
+                            wgpu::FilterMode::Linear,
+                        );
+                        gpu.local_texture_id = Some(id);
+                        gpu.local_texture_gen = tex_gen;
+                    }
+                    Some(id) if tex_gen != gpu.local_texture_gen => {
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        gpu.egui_renderer.update_egui_texture_from_wgpu_texture(
+                            &gpu.descriptors.device,
+                            &view,
+                            wgpu::FilterMode::Linear,
+                            id,
+                        );
+                        gpu.local_texture_gen = tex_gen;
+                    }
+                    Some(_) => {}
+                }
+            }
+            if has_swf {
+                gpu.local_texture_id
+                    .map(|id| (id, STAGE_W as f32, STAGE_H as f32))
+            } else {
+                None
+            }
+        };
 
         let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
-        let tex_id = gpu.game_texture_id;
         let mut new_stage_rect = gpu.last_stage_rect;
         let p1_bindings = ctrl.config().p1_bindings.clone();
         let mut pending_actions = Vec::new();
@@ -273,11 +435,9 @@ impl AppRunner {
                 .frame(egui::Frame::NONE.fill(Color32::BLACK))
                 .show(ui, |ui| {
                     let avail = ui.available_size();
-                    if let Some(id) = tex_id
-                        && has_swf
-                    {
-                        let scale = (avail.x / STAGE_W as f32).min(avail.y / STAGE_H as f32);
-                        let fitted = Vec2::new(STAGE_W as f32 * scale, STAGE_H as f32 * scale);
+                    if let Some((id, tex_w, tex_h)) = active_tex {
+                        let scale = (avail.x / tex_w).min(avail.y / tex_h);
+                        let fitted = Vec2::new(tex_w * scale, tex_h * scale);
                         let top_left = ui.min_rect().min + (avail - fitted) * 0.5;
                         let rect = Rect::from_min_size(top_left, fitted);
                         new_stage_rect = rect;
@@ -285,6 +445,13 @@ impl AppRunner {
                             rect,
                             egui::Image::new(egui::load::SizedTexture::new(id, fitted)),
                         );
+                    } else if is_guest {
+                        ui.centered_and_justified(|ui| {
+                            ui.colored_label(
+                                Color32::WHITE,
+                                "Connected to Host — waiting for first video frame...",
+                            );
+                        });
                     } else {
                         ui.centered_and_justified(|ui| {
                             ui.colored_label(
@@ -378,6 +545,7 @@ impl AppRunner {
             gpu.descriptors
                 .queue
                 .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
+            gpu.window.pre_present_notify();
             gpu.descriptors.queue.present(surface_tex);
         }
 
@@ -393,6 +561,77 @@ impl AppRunner {
                 let p2 = ctrl.config().p2_bindings.clone();
                 self.input.update_bindings(p1, p2);
             }
+        }
+
+        let total_render_ms = r0.elapsed().as_secs_f64() * 1000.0;
+        let egui_present_ms = (total_render_ms - swf_render_ms).max(0.0);
+        let frame_total_ms = self.last_tick_ms + total_render_ms;
+        self.last_tick_ms = 0.0;
+        self.max_frame_ms = self.max_frame_ms.max(frame_total_ms);
+
+        self.perf_frames += 1;
+        if swf_rendered {
+            self.perf_swf_renders += 1;
+            self.accum_swf_render_ms += swf_render_ms;
+        }
+        self.accum_egui_present_ms += egui_present_ms;
+
+        let now = Instant::now();
+        let window_secs = now.duration_since(self.perf_window_start).as_secs_f32();
+        if window_secs >= 0.5 && self.perf_frames > 0 {
+            let frames = self.perf_frames as f32;
+            let display_fps = frames / window_secs;
+            let swf_fps = self.perf_swf_renders as f32 / window_secs;
+            let avg_tick_ms = (self.accum_tick_ms / frames as f64) as f32;
+            let avg_swf_render_ms =
+                (self.accum_swf_render_ms / self.perf_swf_renders.max(1) as f64) as f32;
+            let avg_egui_ms = (self.accum_egui_present_ms / frames as f64) as f32;
+            let avg_render_ms =
+                ((self.accum_swf_render_ms + self.accum_egui_present_ms) / frames as f64) as f32;
+            let max_frame_ms = self.max_frame_ms as f32;
+            let rss_mb = read_rss_mb();
+
+            let (menu_open, has_swf) = if let Some(ctrl) = &mut self.controller {
+                let has_swf = ctrl.has_swf();
+                let st = ctrl.state_mut();
+                st.fps = display_fps;
+                st.frame_ms = avg_tick_ms + avg_render_ms;
+                st.rss_mb = rss_mb;
+                (st.menu_open, has_swf)
+            } else {
+                (true, false)
+            };
+
+            if self.perf_log && now.duration_since(self.last_perf_log) >= Duration::from_secs(2) {
+                self.last_perf_log = now;
+                tracing::info!(
+                    "perf: display_fps={display_fps:.1} swf_fps={swf_fps:.1} tick={avg_tick_ms:.2}ms swf_render={avg_swf_render_ms:.2}ms egui_present={avg_egui_ms:.2}ms max_frame={max_frame_ms:.1}ms rss={rss_mb}MB"
+                );
+            }
+
+            let rss_spike = self.rss_high_water_mb > 0 && rss_mb >= self.rss_high_water_mb + 64;
+            if rss_mb > 0 {
+                self.rss_high_water_mb = self.rss_high_water_mb.max(rss_mb);
+            }
+            if has_swf
+                && !menu_open
+                && now.duration_since(self.start_instant) > Duration::from_secs(5)
+                && now.duration_since(self.last_anomaly_log) >= Duration::from_secs(3)
+                && (max_frame_ms >= 40.0 || display_fps < 25.0 || rss_spike)
+            {
+                self.last_anomaly_log = now;
+                tracing::warn!(
+                    "perf anomaly: display_fps={display_fps:.1} swf_fps={swf_fps:.1} tick={avg_tick_ms:.2}ms swf_render={avg_swf_render_ms:.2}ms egui_present={avg_egui_ms:.2}ms max_frame={max_frame_ms:.1}ms rss={rss_mb}MB"
+                );
+            }
+
+            self.perf_window_start = now;
+            self.perf_frames = 0;
+            self.perf_swf_renders = 0;
+            self.accum_tick_ms = 0.0;
+            self.accum_swf_render_ms = 0.0;
+            self.accum_egui_present_ms = 0.0;
+            self.max_frame_ms = 0.0;
         }
     }
 }
@@ -434,7 +673,7 @@ impl ApplicationHandler for AppRunner {
             WindowEvent::Focused(false) => {
                 let _ = self.input.handle_focus_lost();
                 if let Some(ctrl) = &mut self.controller
-                    && !ctrl.is_online_match()
+                    && !ctrl.is_guest_viewing()
                 {
                     ctrl.runtime_mut().release_all_inputs();
                 }
@@ -479,13 +718,13 @@ impl ApplicationHandler for AppRunner {
                 let logical_pos = Pos2::new(position.x as f32 / scale, position.y as f32 / scale);
                 let rect = gpu.last_stage_rect;
                 if rect.width() > 0.0 && rect.height() > 0.0
-                    && let Some(ctrl) = &mut self.controller
+                    && let Some(ctrl) = &self.controller
                     && !ctrl.state().menu_open
-                    && !ctrl.is_online_match()
+                    && !ctrl.is_guest_viewing()
                 {
                     let sx = ((logical_pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
                     let sy = ((logical_pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
-                    ctrl.runtime_mut().send_mouse_move(sx as f64, sy as f64);
+                    self.pending_mouse_pos = Some((sx as f64, sy as f64));
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -499,19 +738,21 @@ impl ApplicationHandler for AppRunner {
                     && let Some(pos) = gpu.egui_ctx.pointer_latest_pos()
                 {
                     let rect = gpu.last_stage_rect;
-                    if rect.contains(pos)
-                        && let Some(ctrl) = &mut self.controller
-                        && !ctrl.state().menu_open
-                        && !ctrl.is_online_match()
-                    {
-                        let sx = ((pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
-                        let sy = ((pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
-                        ctrl.runtime_mut().send_mouse_button(
-                            sx as f64,
-                            sy as f64,
-                            btn,
-                            state == ElementState::Pressed,
-                        );
+                    if rect.contains(pos) {
+                        self.flush_pending_mouse_move();
+                        if let Some(ctrl) = &mut self.controller
+                            && !ctrl.state().menu_open
+                            && !ctrl.is_guest_viewing()
+                        {
+                            let sx = ((pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
+                            let sy = ((pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
+                            ctrl.runtime_mut().send_mouse_button(
+                                sx as f64,
+                                sy as f64,
+                                btn,
+                                state == ElementState::Pressed,
+                            );
+                        }
                     }
                 }
             }
@@ -532,6 +773,23 @@ impl ApplicationHandler for AppRunner {
             gpu.window.request_redraw();
         }
     }
+}
+
+fn read_rss_mb() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:")
+                    && let Some(kb_str) = rest.split_whitespace().next()
+                    && let Ok(kb) = kb_str.parse::<u64>()
+                {
+                    return (kb / 1024) as u32;
+                }
+            }
+        }
+    }
+    0
 }
 
 fn map_winit_key(code: KeyCode) -> Option<LogicalKey> {
@@ -598,11 +856,49 @@ fn map_winit_key(code: KeyCode) -> Option<LogicalKey> {
     })
 }
 
+fn default_log_directives(debug: bool) -> &'static str {
+    if debug {
+        "info,bvn_app=debug,bvn_runtime=debug,bvn_net=debug,symphonia_bundle_mp3=error,symphonia_core=error,symphonia_metadata=error,calloop=error,wgpu_core=warn,wgpu_hal=warn,naga=warn,iroh=warn,netwatch=warn,h2=warn,hyper=warn"
+    } else {
+        "info,symphonia_bundle_mp3=error,symphonia_core=error,symphonia_metadata=error,calloop=error,wgpu_core=warn,wgpu_hal=warn,naga=warn,iroh=warn,netwatch=warn,h2=warn,hyper=warn"
+    }
+}
+
+fn build_log_filter(debug: bool) -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_log_directives(debug)))
+}
+
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
     let cli = CliArgs::parse();
+    tracing_subscriber::fmt()
+        .with_env_filter(build_log_filter(cli.debug))
+        .init();
     let event_loop = EventLoop::new()?;
     let mut app = AppRunner::new(cli)?;
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_log_filter_silences_symphonia_and_calloop_spam() {
+        let normal = tracing_subscriber::EnvFilter::try_new(default_log_directives(false))
+            .expect("valid normal filter");
+        let normal_str = normal.to_string();
+        assert!(normal_str.contains("symphonia_bundle_mp3=error"));
+        assert!(normal_str.contains("calloop=error"));
+
+        let dbg = tracing_subscriber::EnvFilter::try_new(default_log_directives(true))
+            .expect("valid debug filter");
+        let dbg_str = dbg.to_string();
+        assert!(dbg_str.contains("bvn_app=debug"));
+        assert!(dbg_str.contains("bvn_runtime=debug"));
+        assert!(dbg_str.contains("bvn_net=debug"));
+        assert!(dbg_str.contains("symphonia_bundle_mp3=error"));
+        assert!(dbg_str.contains("calloop=error"));
+    }
 }

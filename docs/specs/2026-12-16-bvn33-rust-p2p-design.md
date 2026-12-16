@@ -1,7 +1,7 @@
 # BleachVSNarutoReborn — Native Rust Client & P2P Online Design Spec
 
 **Date:** 2026-12-16  
-**Status:** Draft (Awaiting Approval)  
+**Status:** Implemented (Host-Stream Fallback Activated per Phase 0 Gate)  
 **Targets:** Linux (`x86_64`) + Windows (`x86_64`)  
 **Repository:** `BleachVSNarutoReborn`
 
@@ -183,8 +183,8 @@ sequenceDiagram
 - **Strict Symmetric NAT / CGNAT:** Handled automatically by `iroh`'s relay fallback. The corner HUD explicitly displays `Relayed` instead of `Direct P2P` so players understand why RTT may be higher.
 - **SWF Missing or Mismatched on Guest:** Detected immediately during `Hello` via `BLAKE3`. Guest is prompted to accept the verified `game.swf` (~69.4 MB) directly from Host over the QUIC reliable stream and caches it locally in the platform cache directory for future sessions.
 - **Runtime Desync:** Detected within 60 frames (`1 s`) via `SyncChecksum`. Displays a clear `DESYNC DETECTED` overlay banner with a one-click synchronized **Resync / Restart Match** action (`ResyncRequest`), resetting both `GameRuntime` instances cleanly to frame 0 with a new `rng_seed`.
-- **Cross-OS Determinism Fallback Policy (Phase 0 Exit Criteria):**
-  - If the Phase 0 Determinism Gate uncovers state divergence across identical inputs (single-machine or Linux ↔ Windows) that cannot be eliminated by locking virtual clock, PRNG seed, and ephemeral storage inside `bvn-runtime`, execution switches `bvn-runtime` to a **Host-Stream** backend (Host runs `game.swf` locally, encodes video frames + audio over `iroh`, and receives `BvnInputMask` datagrams from Guest) while keeping `bvn-protocol` input structures, `bvn-net`, and `bvn-app` room UX intact.
+- **Cross-OS Determinism Fallback Policy (Phase 0 Exit Criteria — ACTIVATED):**
+  - During the Phase 0 Active Determinism Gate (`with_autoplay(true)`), `game.swf` (`800×600 @ 30 FPS`) diverged at frame 30 across two identically seeded `ruffle_core` instances because ActionScript's `flash.utils.getTimer()` reads the OS wall-clock `Instant::now()`. Per this fallback policy, online multiplayer runs in **Host-Stream** mode over `iroh`: Host executes `game.swf` locally, encodes `800×600 @ 30 FPS` JPEG frames + live `cpal` PCM audio chunks over independent QUIC unidirectional streams, and receives `GuestInputDatagram` (`BvnInputMask`) packets at 60 Hz from Guest (Guest needs no local `game.swf`). Offline mode remains 100% native 1:1 `ruffle_core`.
 
 ---
 

@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
 use bvn_net::{NetCommand, NetError, NetEvent, P2pClient, P2pHost, PeerSession, transfer};
-use bvn_protocol::{ControlMessage, InputDatagram};
+use bvn_protocol::{
+    AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, InputDatagram,
+    VideoFramePacket,
+};
 use tempfile::tempdir;
 
 fn drain_until<F>(session: &mut PeerSession, timeout: Duration, mut pred: F) -> NetEvent
@@ -196,7 +199,6 @@ async fn large_chunked_swf_transfer_does_not_drop_ready_event() {
     let src_path = dir.path().join("big.swf");
     let dst_path = dir.path().join("big_dst.swf");
 
-    // 8 MiB payload (> 128 chunks) ensures progress throttling does not starve SwfReady
     let payload: Vec<u8> = (0..8_000_000u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&src_path, &payload).unwrap();
     let (expected_hash, expected_size) = transfer::compute_file_blake3(&src_path).unwrap();
@@ -223,6 +225,94 @@ async fn large_chunked_swf_transfer_does_not_drop_ready_event() {
         ev,
         NetEvent::SwfReady { blake3, .. } if blake3 == expected_hash
     ));
+
+    server.shutdown();
+    client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_stream_video_audio_and_guest_input_over_iroh() {
+    let host = P2pHost::bind().await.expect("bind host");
+    let ticket = host.ticket();
+
+    let accept_task = tokio::spawn(async move { host.accept().await });
+    let mut client = P2pClient::connect(&ticket).await.expect("client connect");
+    let mut server = accept_task.await.expect("join").expect("host accept");
+
+    server
+        .try_send(NetCommand::SendControl(ControlMessage::StreamHello {
+            protocol_version: 1,
+            width: 800,
+            height: 600,
+            fps: 30,
+            jpeg_quality: 82,
+        }))
+        .unwrap();
+
+    let hello = drain_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, NetEvent::Control(ControlMessage::StreamHello { .. }))
+    });
+    assert!(matches!(
+        hello,
+        NetEvent::Control(ControlMessage::StreamHello {
+            width: 800,
+            height: 600,
+            fps: 30,
+            ..
+        })
+    ));
+
+    for seq in 0..4u32 {
+        server
+            .try_send(NetCommand::SendVideoFrame(VideoFramePacket {
+                seq,
+                width: 800,
+                height: 600,
+                jpeg: vec![0xFF, 0xD8, seq as u8, 0xFF, 0xD9],
+            }))
+            .unwrap();
+        server
+            .try_send(NetCommand::SendAudioChunk(AudioChunkPacket {
+                seq,
+                sample_rate: 48_000,
+                channels: 2,
+                pcm_i16_le: vec![1, 2, 3, 4],
+            }))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    for seq in 0..10u32 {
+        client
+            .try_send(NetCommand::SendGuestInput(GuestInputDatagram {
+                seq,
+                mask: BvnInputMask::ATTACK.bits(),
+            }))
+            .unwrap();
+    }
+
+    let mut got_videos = 0u32;
+    let mut got_audios = 0u32;
+    let mut got_inputs = 0u32;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (got_videos < 4 || got_audios < 4 || got_inputs < 10) && Instant::now() < deadline {
+        while client.try_recv_video().is_some() {
+            got_videos += 1;
+        }
+        while client.try_recv_audio().is_some() {
+            got_audios += 1;
+        }
+        while let Some(ev) = server.try_recv() {
+            if matches!(ev, NetEvent::GuestInput(_)) {
+                got_inputs += 1;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(got_videos, 4);
+    assert_eq!(got_audios, 4);
+    assert_eq!(got_inputs, 10);
 
     server.shutdown();
     client.shutdown();

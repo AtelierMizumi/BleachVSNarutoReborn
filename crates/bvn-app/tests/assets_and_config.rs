@@ -2,7 +2,7 @@ use bvn_app::app::InputState;
 use bvn_app::assets;
 use bvn_app::config::AppConfig;
 use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
-use bvn_runtime::{KeyBindingSet, LogicalKey};
+use bvn_runtime::{KeyBindingSet, LogicalKey, RenderQuality};
 use tempfile::tempdir;
 
 #[test]
@@ -68,6 +68,15 @@ fn app_config_toml_roundtrip_and_delay_clamping() {
     std::fs::write(&cfg_path, "input_delay = 0\nshow_hud = true\n").unwrap();
     let clamped_low = AppConfig::load_from(&cfg_path).unwrap();
     assert_eq!(clamped_low.input_delay, MIN_INPUT_DELAY);
+    assert_eq!(clamped_low.render_quality, RenderQuality::High);
+
+    let med_cfg = AppConfig {
+        render_quality: RenderQuality::Medium,
+        ..Default::default()
+    };
+    med_cfg.save_to(&cfg_path).unwrap();
+    let loaded_med = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(loaded_med.render_quality, RenderQuality::Medium);
 }
 
 #[test]

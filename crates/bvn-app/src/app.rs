@@ -1,18 +1,27 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use bvn_net::{NetCommand, NetEvent, P2pClient, P2pHost, PeerSession, validate_ticket};
 use bvn_protocol::{
-    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, LockstepSession, PROTOCOL_VERSION,
-    PlayerRole, StepDecision, SyncStatus, TICK_RATE_HZ,
+    AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, PROTOCOL_VERSION,
+    VideoFramePacket,
 };
-use bvn_runtime::{GameRuntime, InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey, RuntimeMode};
+use bvn_runtime::stream_codec::{decode_jpeg_rgba, encode_rgba_jpeg};
+use bvn_runtime::{
+    AudioTap, GameRuntime, InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey,
+    RemoteAudioPlayer, RuntimeMode,
+};
 use crossbeam_channel::{Receiver, bounded};
 use tokio::task::AbortHandle;
 
 use crate::config::AppConfig;
 use crate::overlay::{OverlayAction, OverlayPhase, OverlayState};
+
+const HOST_STREAM_FPS: u8 = 30;
+const GUEST_INPUT_TIMEOUT_MS: u64 = 5000;
 
 /// Tracks locally held keys and converts them into `BvnInputMask`s or
 /// edge-triggered release events on OS window focus loss.
@@ -83,27 +92,36 @@ enum PendingJoinEvent {
     Failed(String),
 }
 
-/// Coordinates `GameRuntime`, `PeerSession`, `LockstepSession`, and `OverlayState`
-/// without owning any window or display handle so it is unit/integration testable.
+/// Coordinates `GameRuntime`, Host-Stream `PeerSession`, background JPEG
+/// encode/decode threads, audio tee/playback, and `OverlayState`.
 pub struct OnlineController<R: GameRuntime> {
     tokio_rt: tokio::runtime::Handle,
     runtime: R,
-    swf_path: Option<PathBuf>,
     swf_bytes: Option<Vec<u8>>,
-    swf_blake3: Option<[u8; 32]>,
-    cache_dest: PathBuf,
     config: AppConfig,
     overlay: OverlayState,
-    role: Option<PlayerRole>,
-    epoch: u32,
     session: Option<PeerSession>,
-    lockstep: Option<LockstepSession>,
     pending_host_rx: Option<Receiver<PendingHostEvent>>,
     pending_host_abort: Option<AbortHandle>,
     pending_join_rx: Option<Receiver<PendingJoinEvent>>,
     pending_join_abort: Option<AbortHandle>,
     pending_pick_rx: Option<Receiver<Option<PathBuf>>>,
-    pending_swf_offer: Option<(u64, [u8; 32])>,
+
+    // Host streaming state
+    jpeg_quality_atomic: Arc<AtomicU8>,
+    host_encoded_rx: Option<Receiver<VideoFramePacket>>,
+    host_audio_tap: Option<AudioTap>,
+    host_audio_rx: Option<Receiver<AudioChunkPacket>>,
+    guest_last_seq: Option<u32>,
+    guest_mask: BvnInputMask,
+    guest_last_seen_ms: Option<u64>,
+
+    // Guest viewing state
+    guest_input_seq: u32,
+    guest_encode_tx: Option<crossbeam_channel::Sender<VideoFramePacket>>,
+    guest_decoded_rx: Option<Receiver<(Vec<u8>, u16, u16)>>,
+    latest_remote_frame: Option<(Vec<u8>, u16, u16)>,
+    remote_audio: Option<RemoteAudioPlayer>,
 }
 
 impl<R: GameRuntime> OnlineController<R> {
@@ -111,17 +129,21 @@ impl<R: GameRuntime> OnlineController<R> {
         tokio_rt: tokio::runtime::Handle,
         mut runtime: R,
         swf_path: Option<PathBuf>,
-        cache_dest: PathBuf,
         config: AppConfig,
     ) -> Self {
         let mut swf_bytes = None;
-        let mut swf_blake3 = None;
         let mut startup_err = None;
+        runtime.set_quality(config.render_quality);
         if let Some(path) = &swf_path {
             match std::fs::read(path) {
                 Ok(bytes) => match runtime.load_swf(&bytes, RuntimeMode::Offline) {
                     Ok(()) => {
-                        swf_blake3 = Some(*blake3::hash(&bytes).as_bytes());
+                        tracing::info!(
+                            path = %path.display(),
+                            bytes = bytes.len(),
+                            quality = ?config.render_quality,
+                            "loaded local game.swf"
+                        );
                         swf_bytes = Some(bytes);
                     }
                     Err(err) => {
@@ -135,29 +157,47 @@ impl<R: GameRuntime> OnlineController<R> {
         }
 
         let menu_open = swf_bytes.is_none();
-        let mut overlay = OverlayState::new(config.input_delay, config.show_hud, menu_open);
+        let mut overlay = OverlayState::new(
+            config.jpeg_quality,
+            config.render_quality,
+            config.show_hud,
+            menu_open,
+        );
         overlay.error_message = startup_err;
 
         Self {
             tokio_rt,
             runtime,
-            swf_path,
             swf_bytes,
-            swf_blake3,
-            cache_dest,
+            jpeg_quality_atomic: Arc::new(AtomicU8::new(config.jpeg_quality)),
             config,
             overlay,
-            role: None,
-            epoch: 0,
             session: None,
-            lockstep: None,
             pending_host_rx: None,
             pending_host_abort: None,
             pending_join_rx: None,
             pending_join_abort: None,
             pending_pick_rx: None,
-            pending_swf_offer: None,
+            host_encoded_rx: None,
+            host_audio_tap: None,
+            host_audio_rx: None,
+            guest_last_seq: None,
+            guest_mask: BvnInputMask::empty(),
+            guest_last_seen_ms: None,
+            guest_input_seq: 0,
+            guest_encode_tx: None,
+            guest_decoded_rx: None,
+            latest_remote_frame: None,
+            remote_audio: None,
         }
+    }
+
+    pub fn attach_host_audio_tap(&mut self, tap: AudioTap) {
+        self.host_audio_tap = Some(tap);
+    }
+
+    pub fn has_remote_audio(&self) -> bool {
+        self.remote_audio.is_some()
     }
 
     pub fn state(&self) -> &OverlayState {
@@ -184,19 +224,30 @@ impl<R: GameRuntime> OnlineController<R> {
         self.swf_bytes.is_some()
     }
 
-    pub fn is_online_match(&self) -> bool {
-        matches!(self.overlay.phase, OverlayPhase::InMatch)
+    pub fn is_guest_viewing(&self) -> bool {
+        matches!(self.overlay.phase, OverlayPhase::GuestViewing)
+    }
+
+    pub fn is_hosting_streaming(&self) -> bool {
+        matches!(self.overlay.phase, OverlayPhase::HostingStreaming)
+    }
+
+    pub fn take_latest_remote_frame(&mut self) -> Option<(Vec<u8>, u16, u16)> {
+        self.latest_remote_frame.take()
     }
 
     pub fn load_local_swf(&mut self, path: &Path) -> Result<(), String> {
         let bytes = std::fs::read(path).map_err(|e| format!("failed to read SWF: {e}"))?;
-        let hash = *blake3::hash(&bytes).as_bytes();
         self.runtime
             .load_swf(&bytes, RuntimeMode::Offline)
             .map_err(|e| e.to_string())?;
-        self.swf_path = Some(path.to_path_buf());
+        tracing::info!(
+            path = %path.display(),
+            bytes = bytes.len(),
+            quality = ?self.config.render_quality,
+            "loaded local game.swf"
+        );
         self.swf_bytes = Some(bytes);
-        self.swf_blake3 = Some(hash);
         self.overlay.error_message = None;
         Ok(())
     }
@@ -206,11 +257,6 @@ impl<R: GameRuntime> OnlineController<R> {
             OverlayAction::PlayOffline => {
                 self.teardown_session(None);
                 self.overlay.menu_open = false;
-                if let Some(bytes) = &self.swf_bytes
-                    && let Err(err) = self.runtime.load_swf(bytes, RuntimeMode::Offline)
-                {
-                    self.overlay.error_message = Some(err.to_string());
-                }
             }
             OverlayAction::HostRoom => {
                 if self.swf_bytes.is_none() {
@@ -221,8 +267,6 @@ impl<R: GameRuntime> OnlineController<R> {
                 self.teardown_session(None);
                 self.overlay.error_message = None;
                 self.overlay.phase = OverlayPhase::HostingBinding;
-                self.role = Some(PlayerRole::HostP1);
-                self.epoch = 0;
 
                 let (tx, rx) = bounded(4);
                 self.pending_host_rx = Some(rx);
@@ -259,8 +303,6 @@ impl<R: GameRuntime> OnlineController<R> {
                 self.teardown_session(None);
                 self.overlay.error_message = None;
                 self.overlay.phase = OverlayPhase::Joining;
-                self.role = Some(PlayerRole::GuestP2);
-                self.epoch = 0;
 
                 let (tx, rx) = bounded(2);
                 self.pending_join_rx = Some(rx);
@@ -276,49 +318,25 @@ impl<R: GameRuntime> OnlineController<R> {
                 });
                 self.pending_join_abort = Some(handle.abort_handle());
             }
-            OverlayAction::ConfirmSwfTransfer => {
-                if let (Some(sess), Some((size, blake3))) =
-                    (&self.session, self.pending_swf_offer)
-                {
-                    let _ = sess.try_send(NetCommand::AcceptSwfTransfer {
-                        dest_path: self.cache_dest.clone(),
-                        expected_size: size,
-                        expected_blake3: blake3,
-                    });
-                    let _ = sess.try_send(NetCommand::SendControl(ControlMessage::SwfRequest));
-                    self.overlay.phase = OverlayPhase::SwfTransferring {
-                        received_bytes: 0,
-                        total_bytes: size,
-                    };
-                }
-            }
-            OverlayAction::CancelSwfTransfer => {
-                self.teardown_session(Some("Cancelled SWF download".into()));
-            }
-            OverlayAction::SetInputDelay(delay) => {
-                self.config.input_delay = delay;
+            OverlayAction::SetJpegQuality(q) => {
+                self.config.jpeg_quality = q;
                 self.config.clamp();
-                if !self.is_online_match() {
-                    self.overlay.input_delay = self.config.input_delay;
-                }
+                self.overlay.jpeg_quality = self.config.jpeg_quality;
+                self.jpeg_quality_atomic
+                    .store(self.config.jpeg_quality, Ordering::Relaxed);
                 self.config.save_default();
+            }
+            OverlayAction::SetRenderQuality(q) => {
+                self.config.render_quality = q;
+                self.overlay.render_quality = q;
+                self.runtime.set_quality(q);
+                self.config.save_default();
+                tracing::info!(quality = ?q, "updated stage render quality");
             }
             OverlayAction::UpdateP1Binding(act, key) => {
                 self.config.p1_bindings.set_key_for(act, key);
                 self.config.save_default();
             }
-            OverlayAction::ResyncMatch => match self.role {
-                Some(PlayerRole::HostP1) => {
-                    self.host_initiate_resync();
-                }
-                Some(PlayerRole::GuestP2) => {
-                    if let Some(sess) = &self.session {
-                        let _ =
-                            sess.try_send(NetCommand::SendControl(ControlMessage::ResyncRequest));
-                    }
-                }
-                None => {}
-            },
             OverlayAction::Disconnect => {
                 self.teardown_session(None);
             }
@@ -339,86 +357,65 @@ impl<R: GameRuntime> OnlineController<R> {
         }
     }
 
-    pub fn step(&mut self, local_mask: BvnInputMask, now_ms: u64) -> Option<StepDecision> {
+    /// Advances networking & streaming for one 60 Hz tick. Returns `(p1, p2)`
+    /// masks when Host is actively running the local `GameRuntime` in Host-Stream mode.
+    pub fn step(&mut self, local_mask: BvnInputMask, now_ms: u64) -> Option<(BvnInputMask, BvnInputMask)> {
         self.poll_pending_file_picker();
         self.poll_pending_connections();
-        self.drain_session_events();
+        self.drain_session_events(now_ms);
 
-        if !matches!(self.overlay.phase, OverlayPhase::InMatch) {
-            return None;
-        }
-
-        let Some(lockstep) = &mut self.lockstep else {
-            return None;
-        };
-
-        if lockstep.can_submit_local_input() {
-            let pkt = lockstep.submit_local_input(local_mask);
-            if let Some(sess) = &self.session {
-                let _ = sess.try_send(NetCommand::SendInput(pkt));
-            }
-        } else if let Some(keepalive) = lockstep.latest_local_datagram()
-            && let Some(sess) = &self.session
-        {
-            let _ = sess.try_send(NetCommand::SendInput(keepalive));
-        }
-
-        let decision = lockstep.advance_if_ready(now_ms);
-        match decision {
-            StepDecision::Step { frame, p1, p2 } => {
-                self.overlay.stalled = false;
-                self.runtime.apply_player_inputs(p1, p2);
-                self.runtime.tick_fixed();
-
-                if frame > 0 && frame.is_multiple_of(CHECKSUM_INTERVAL_FRAMES) {
-                    let digest = self.runtime.state_digest();
-                    let epoch = lockstep.epoch();
-                    let status = lockstep.record_local_checksum(frame, digest);
-                    self.apply_sync_status(status);
-                    if let Some(sess) = &self.session {
-                        let _ = sess.try_send(NetCommand::SendControl(
-                            ControlMessage::SyncChecksum {
-                                epoch,
-                                frame,
-                                digest,
-                            },
-                        ));
+        match self.overlay.phase {
+            OverlayPhase::HostingStreaming => {
+                if let Some(rx) = &self.host_encoded_rx
+                    && let Some(sess) = &self.session
+                {
+                    while let Ok(pkt) = rx.try_recv() {
+                        let _ = sess.try_send(NetCommand::SendVideoFrame(pkt));
                     }
                 }
+                if let Some(rx) = &self.host_audio_rx
+                    && let Some(sess) = &self.session
+                {
+                    while let Ok(chunk) = rx.try_recv() {
+                        let _ = sess.try_send(NetCommand::SendAudioChunk(chunk));
+                    }
+                }
+
+                // Clear held guest buttons if Guest stopped sending inputs for > 5 seconds.
+                if let Some(last_seen) = self.guest_last_seen_ms
+                    && now_ms.saturating_sub(last_seen) >= GUEST_INPUT_TIMEOUT_MS
+                {
+                    self.guest_mask = BvnInputMask::empty();
+                }
+
+                let p2 = self.guest_mask;
+                self.runtime.apply_player_inputs(local_mask, p2);
+                self.runtime.tick_fixed();
+                Some((local_mask, p2))
             }
-            StepDecision::WaitForRemote => {
-                // Pause simulation cleanly without injecting key-up events into Ruffle.
-                self.overlay.stalled = true;
+            OverlayPhase::GuestViewing => {
+                if let Some(sess) = &self.session {
+                    let pkt = GuestInputDatagram {
+                        seq: self.guest_input_seq,
+                        mask: local_mask.bits(),
+                    };
+                    self.guest_input_seq = self.guest_input_seq.wrapping_add(1);
+                    let _ = sess.try_send(NetCommand::SendGuestInput(pkt));
+                }
+
+                if let Some(rx) = &self.guest_decoded_rx {
+                    let mut newest = None;
+                    while let Ok(frame) = rx.try_recv() {
+                        newest = Some(frame);
+                    }
+                    if let Some(frame) = newest {
+                        self.latest_remote_frame = Some(frame);
+                        self.overlay.waiting_for_video = false;
+                    }
+                }
+                None
             }
-            StepDecision::Stalled { .. } => {
-                self.teardown_session(Some("Connection timed out (5s stall)".into()));
-            }
-        }
-        Some(decision)
-    }
-
-    pub fn epoch_for_test(&self) -> Option<u32> {
-        self.lockstep.as_ref().map(|l| l.epoch())
-    }
-
-    pub fn lockstep_next_target_for_test(&self) -> Option<u32> {
-        self.lockstep.as_ref().map(|l| l.next_local_target_frame())
-    }
-
-    pub fn start_offline_or_test_online(&mut self, role: PlayerRole, rng_seed: u64, delay: u8) {
-        self.role = Some(role);
-        self.start_online_match(0, rng_seed, delay);
-    }
-
-    pub fn inject_control_for_test(&mut self, msg: ControlMessage) {
-        self.handle_control_message(msg);
-    }
-
-    pub fn record_local_checksum_for_test(&mut self, frame: u32) {
-        let digest = self.runtime.state_digest();
-        if let Some(lockstep) = &mut self.lockstep {
-            let status = lockstep.record_local_checksum(frame, digest);
-            self.apply_sync_status(status);
+            _ => None,
         }
     }
 
@@ -446,11 +443,19 @@ impl<R: GameRuntime> OnlineController<R> {
         for ev in host_events {
             match ev {
                 PendingHostEvent::Bound { ticket } => {
+                    tracing::info!("P2P host room bound and waiting for guest");
                     self.overlay.phase = OverlayPhase::HostingWaiting { ticket };
                 }
                 PendingHostEvent::Accepted(sess) => {
+                    let _ = sess.try_send(NetCommand::SendControl(ControlMessage::StreamHello {
+                        protocol_version: PROTOCOL_VERSION,
+                        width: 800,
+                        height: 600,
+                        fps: HOST_STREAM_FPS,
+                        jpeg_quality: self.config.jpeg_quality,
+                    }));
                     self.session = Some(sess);
-                    self.send_hello();
+                    self.begin_host_streaming();
                     clear_host = true;
                 }
                 PendingHostEvent::Failed(err) => {
@@ -474,7 +479,6 @@ impl<R: GameRuntime> OnlineController<R> {
             match ev {
                 PendingJoinEvent::Connected(sess) => {
                     self.session = Some(sess);
-                    self.send_hello();
                     clear_join = true;
                 }
                 PendingJoinEvent::Failed(err) => {
@@ -489,11 +493,20 @@ impl<R: GameRuntime> OnlineController<R> {
         }
     }
 
-    fn drain_session_events(&mut self) {
+    fn drain_session_events(&mut self, now_ms: u64) {
         let mut events = Vec::new();
+        let mut latest_video: Option<VideoFramePacket> = None;
+        let mut audio_chunks = Vec::new();
+
         if let Some(sess) = &mut self.session {
             while let Some(ev) = sess.try_recv() {
                 events.push(ev);
+            }
+            while let Some(vid) = sess.try_recv_video() {
+                latest_video = Some(vid);
+            }
+            while let Some(aud) = sess.try_recv_audio() {
+                audio_chunks.push(aud);
             }
         }
 
@@ -501,57 +514,52 @@ impl<R: GameRuntime> OnlineController<R> {
             match ev {
                 NetEvent::Connected { .. } => {}
                 NetEvent::Control(msg) => self.handle_control_message(msg),
-                NetEvent::Input(pkt) => {
-                    if let Some(lockstep) = &mut self.lockstep {
-                        lockstep.ingest_remote_datagram(pkt);
+                NetEvent::GuestInput(pkt) => {
+                    let is_newer = self
+                        .guest_last_seq
+                        .is_none_or(|prev| pkt.seq.wrapping_sub(prev) < 0x8000_0000);
+                    if is_newer {
+                        self.guest_last_seq = Some(pkt.seq);
+                        self.guest_mask = BvnInputMask::from_bits_truncate(pkt.mask);
+                        self.guest_last_seen_ms = Some(now_ms);
                     }
-                }
-                NetEvent::SwfProgress {
-                    received_bytes,
-                    total_bytes,
-                } => {
-                    self.overlay.phase = OverlayPhase::SwfTransferring {
-                        received_bytes,
-                        total_bytes,
-                    };
-                }
-                NetEvent::SwfReady { path, blake3 } => {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            self.swf_path = Some(path);
-                            self.swf_bytes = Some(bytes);
-                            self.swf_blake3 = Some(blake3);
-                            self.overlay.error_message = None;
-                            if let Some(sess) = &self.session {
-                                let _ = sess.try_send(NetCommand::SendControl(
-                                    ControlMessage::Hello {
-                                        protocol_version: PROTOCOL_VERSION,
-                                        swf_blake3: Some(blake3),
-                                    },
-                                ));
-                            }
-                        }
-                        Err(err) => self.teardown_session(Some(format!("failed to read SWF: {err}"))),
-                    }
-                }
-                NetEvent::SwfTransferFailed(err) => {
-                    self.teardown_session(Some(format!("SWF transfer failed: {err}")));
                 }
                 NetEvent::Telemetry(t) => {
+                    if t.path_kind != self.overlay.telemetry.path_kind {
+                        tracing::info!(path = ?t.path_kind, rtt_ms = t.rtt_ms, "P2P path updated");
+                    }
                     self.overlay.telemetry = t;
                 }
                 NetEvent::Disconnected(reason) => {
                     self.teardown_session(Some(reason));
+                    return;
                 }
+                NetEvent::Input(_)
+                | NetEvent::SwfProgress { .. }
+                | NetEvent::SwfReady { .. }
+                | NetEvent::SwfTransferFailed(_) => {}
+            }
+        }
+
+        if let Some(vid) = latest_video
+            && let Some(tx) = &self.guest_encode_tx
+        {
+            let _ = tx.try_send(vid);
+        }
+
+        if !audio_chunks.is_empty()
+            && let Some(player) = &self.remote_audio
+        {
+            for chunk in &audio_chunks {
+                player.push_chunk(chunk);
             }
         }
     }
 
     fn handle_control_message(&mut self, msg: ControlMessage) {
         match msg {
-            ControlMessage::Hello {
-                protocol_version,
-                swf_blake3,
+            ControlMessage::StreamHello {
+                protocol_version, ..
             } => {
                 if protocol_version != PROTOCOL_VERSION {
                     self.teardown_session(Some(format!(
@@ -559,164 +567,141 @@ impl<R: GameRuntime> OnlineController<R> {
                     )));
                     return;
                 }
-                if self.role == Some(PlayerRole::HostP1) {
-                    let Some(host_hash) = self.swf_blake3 else {
-                        self.teardown_session(Some("Host has no SWF loaded".into()));
-                        return;
-                    };
-                    if swf_blake3 != Some(host_hash) {
-                        let size = self.swf_bytes.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                        if let Some(sess) = &self.session {
-                            let _ = sess.try_send(NetCommand::SendControl(ControlMessage::SwfOffer {
-                                size,
-                                blake3: host_hash,
-                            }));
-                        }
-                    } else {
-                        let seed = generate_seed();
-                        let delay = self.config.input_delay;
-                        let epoch = self.epoch;
-                        if let Some(sess) = &self.session {
-                            let _ = sess.try_send(NetCommand::SendControl(
-                                ControlMessage::SessionStart {
-                                    epoch,
-                                    rng_seed: seed,
-                                    input_delay: delay,
-                                    tick_rate_hz: TICK_RATE_HZ,
-                                },
-                            ));
-                        }
-                        self.start_online_match(epoch, seed, delay);
-                    }
+                if let Some(sess) = &self.session {
+                    let _ = sess.try_send(NetCommand::SendControl(ControlMessage::StreamReady));
                 }
+                self.begin_guest_viewing();
             }
-            ControlMessage::SwfOffer { size, blake3 } => {
-                if self.role == Some(PlayerRole::GuestP2) {
-                    self.pending_swf_offer = Some((size, blake3));
-                    self.overlay.phase = OverlayPhase::SwfTransferPrompt { size, blake3 };
-                }
-            }
-            ControlMessage::SwfRequest => {
-                if let (Some(sess), Some(path)) = (&self.session, &self.swf_path) {
-                    let _ = sess.try_send(NetCommand::SendSwfFile(path.clone()));
-                }
-            }
-            ControlMessage::SwfAccept => {}
-            ControlMessage::SessionStart {
-                epoch,
-                rng_seed,
-                input_delay,
-                tick_rate_hz,
-            } => {
-                if self.role != Some(PlayerRole::GuestP2) {
-                    return;
-                }
-                if tick_rate_hz != TICK_RATE_HZ {
-                    self.teardown_session(Some(format!(
-                        "unsupported tick rate {tick_rate_hz} Hz (expected {TICK_RATE_HZ})"
-                    )));
-                    return;
-                }
-                if self.lockstep.is_some() && epoch > self.epoch {
-                    self.reset_online_match(epoch, rng_seed, input_delay);
-                } else {
-                    self.start_online_match(epoch, rng_seed, input_delay);
-                }
-            }
-            ControlMessage::SyncChecksum {
-                epoch,
-                frame,
-                digest,
-            } => {
-                if let Some(lockstep) = &mut self.lockstep {
-                    let status = lockstep.record_remote_checksum(epoch, frame, digest);
-                    self.apply_sync_status(status);
-                }
-            }
-            ControlMessage::ResyncRequest => {
-                if self.role == Some(PlayerRole::HostP1) {
-                    self.host_initiate_resync();
-                }
-            }
+            ControlMessage::StreamReady => {}
             ControlMessage::Disconnect { reason } => {
                 self.teardown_session(Some(reason));
             }
+            ControlMessage::Hello { .. }
+            | ControlMessage::SwfOffer { .. }
+            | ControlMessage::SwfRequest
+            | ControlMessage::SwfAccept
+            | ControlMessage::SessionStart { .. }
+            | ControlMessage::SyncChecksum { .. }
+            | ControlMessage::ResyncRequest => {}
         }
     }
 
-    fn host_initiate_resync(&mut self) {
-        self.epoch = self.epoch.saturating_add(1);
-        let epoch = self.epoch;
-        let seed = generate_seed();
-        let delay = self.config.input_delay;
-        if let Some(sess) = &self.session {
-            let _ = sess.try_send(NetCommand::SendControl(ControlMessage::SessionStart {
-                epoch,
-                rng_seed: seed,
-                input_delay: delay,
-                tick_rate_hz: TICK_RATE_HZ,
-            }));
-        }
-        self.reset_online_match(epoch, seed, delay);
-    }
+    fn begin_host_streaming(&mut self) {
+        let (cap_tx, cap_rx) = bounded::<(Vec<u8>, u16, u16)>(2);
+        let (enc_tx, enc_rx) = bounded::<VideoFramePacket>(4);
+        let quality_atomic = Arc::clone(&self.jpeg_quality_atomic);
 
-    fn send_hello(&self) {
-        if let Some(sess) = &self.session {
-            let _ = sess.try_send(NetCommand::SendControl(ControlMessage::Hello {
-                protocol_version: PROTOCOL_VERSION,
-                swf_blake3: self.swf_blake3,
-            }));
-        }
-    }
+        std::thread::Builder::new()
+            .name("bvn-host-jpeg-enc".into())
+            .spawn(move || {
+                let min_interval = Duration::from_millis(1000 / HOST_STREAM_FPS as u64);
+                let mut last_sent = std::time::Instant::now() - min_interval;
+                let mut seq: u32 = 0;
 
-    fn start_online_match(&mut self, epoch: u32, rng_seed: u64, input_delay: u8) {
-        let Some(role) = self.role else {
-            return;
-        };
-        let Some(bytes) = &self.swf_bytes else {
-            self.teardown_session(Some("Cannot start match without SWF bytes".into()));
-            return;
-        };
-        if let Err(err) = self
-            .runtime
-            .load_swf(bytes, RuntimeMode::Online { rng_seed })
-        {
-            self.teardown_session(Some(err.to_string()));
-            return;
-        }
-        match LockstepSession::new_with_epoch(role, epoch, input_delay) {
-            Ok(session) => {
-                self.epoch = epoch;
-                self.lockstep = Some(session);
-                self.overlay.input_delay = input_delay;
-                self.overlay.phase = OverlayPhase::InMatch;
-                self.overlay.menu_open = false;
-                self.overlay.stalled = false;
-                self.overlay.desync_frame = None;
-                self.overlay.error_message = None;
+                while let Ok((mut rgba, mut w, mut h)) = cap_rx.recv() {
+                    // Drain any queued newer capture so we only encode the freshest frame.
+                    while let Ok((newer_rgba, nw, nh)) = cap_rx.try_recv() {
+                        rgba = newer_rgba;
+                        w = nw;
+                        h = nh;
+                    }
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_sent) < min_interval {
+                        continue;
+                    }
+                    last_sent = now;
+                    let quality = quality_atomic.load(Ordering::Relaxed);
+                    if let Ok(jpeg) = encode_rgba_jpeg(&rgba, w, h, quality) {
+                        let pkt = VideoFramePacket {
+                            seq,
+                            width: w,
+                            height: h,
+                            jpeg,
+                        };
+                        seq = seq.wrapping_add(1);
+                        let _ = enc_tx.try_send(pkt);
+                    }
+                }
+            })
+            .ok();
+
+        self.runtime.enable_frame_capture(Some(cap_tx));
+        self.host_encoded_rx = Some(enc_rx);
+
+        if let Some(tap) = &self.host_audio_tap {
+            let (aud_tx, aud_rx) = bounded::<AudioChunkPacket>(32);
+            if let Ok(mut guard) = tap.lock() {
+                *guard = Some(aud_tx);
             }
-            Err(err) => self.teardown_session(Some(err.to_string())),
+            self.host_audio_rx = Some(aud_rx);
         }
+
+        self.guest_last_seq = None;
+        self.guest_mask = BvnInputMask::empty();
+        self.guest_last_seen_ms = None;
+        self.overlay.phase = OverlayPhase::HostingStreaming;
+        self.overlay.menu_open = false;
+        self.overlay.error_message = None;
+        tracing::info!(
+            fps = HOST_STREAM_FPS,
+            jpeg_quality = self.config.jpeg_quality,
+            "host P2P streaming started"
+        );
     }
 
-    fn reset_online_match(&mut self, epoch: u32, rng_seed: u64, input_delay: u8) {
-        self.epoch = epoch;
-        if let Some(lockstep) = &mut self.lockstep {
-            let _ = lockstep.reset_with_epoch(epoch, input_delay);
-        }
-        let _ = self.runtime.reset_match(rng_seed);
-        self.overlay.input_delay = input_delay;
-        self.overlay.desync_frame = None;
-        self.overlay.stalled = false;
-    }
+    fn begin_guest_viewing(&mut self) {
+        let (raw_tx, raw_rx) = bounded::<VideoFramePacket>(4);
+        let (dec_tx, dec_rx) = bounded::<(Vec<u8>, u16, u16)>(2);
 
-    fn apply_sync_status(&mut self, status: SyncStatus) {
-        if let SyncStatus::Desync { frame, .. } = status {
-            self.overlay.desync_frame = Some(frame);
+        std::thread::Builder::new()
+            .name("bvn-guest-jpeg-dec".into())
+            .spawn(move || {
+                let mut last_seq: Option<u32> = None;
+                while let Ok(mut pkt) = raw_rx.recv() {
+                    while let Ok(newer) = raw_rx.try_recv() {
+                        pkt = newer;
+                    }
+                    let is_newer =
+                        last_seq.is_none_or(|prev| pkt.seq.wrapping_sub(prev) < 0x8000_0000);
+                    if !is_newer {
+                        continue;
+                    }
+                    last_seq = Some(pkt.seq);
+                    if let Ok(decoded) = decode_jpeg_rgba(&pkt.jpeg) {
+                        let _ = dec_tx.try_send(decoded);
+                    }
+                }
+            })
+            .ok();
+
+        self.guest_input_seq = 0;
+        self.guest_encode_tx = Some(raw_tx);
+        self.guest_decoded_rx = Some(dec_rx);
+        self.latest_remote_frame = None;
+        if self.remote_audio.is_none() {
+            match RemoteAudioPlayer::new() {
+                Ok(player) => self.remote_audio = Some(player),
+                Err(err) => tracing::warn!("remote audio init skipped: {err}"),
+            }
+        } else if let Some(audio) = &self.remote_audio {
+            audio.clear();
         }
+        self.overlay.phase = OverlayPhase::GuestViewing;
+        self.overlay.waiting_for_video = true;
+        self.overlay.menu_open = false;
+        self.overlay.error_message = None;
+        tracing::info!("guest P2P stream viewer started");
     }
 
     fn teardown_session(&mut self, error: Option<String>) {
+        if self.session.is_some()
+            || !matches!(self.overlay.phase, OverlayPhase::Offline)
+        {
+            tracing::info!(
+                reason = error.as_deref().unwrap_or("disconnect"),
+                "tearing down P2P session"
+            );
+        }
         if let Some(abort) = self.pending_host_abort.take() {
             abort.abort();
         }
@@ -729,27 +714,29 @@ impl<R: GameRuntime> OnlineController<R> {
             }));
             sess.shutdown();
         }
+        self.runtime.enable_frame_capture(None);
+        if let Some(tap) = &self.host_audio_tap
+            && let Ok(mut guard) = tap.lock()
+        {
+            *guard = None;
+        }
+        self.remote_audio = None;
         self.pending_host_rx = None;
         self.pending_join_rx = None;
-        self.pending_swf_offer = None;
-        self.lockstep = None;
-        self.role = None;
-        self.epoch = 0;
+        self.host_encoded_rx = None;
+        self.host_audio_rx = None;
+        self.guest_encode_tx = None;
+        self.guest_decoded_rx = None;
+        self.latest_remote_frame = None;
+        self.guest_last_seq = None;
+        self.guest_mask = BvnInputMask::empty();
+        self.guest_last_seen_ms = None;
         self.runtime.release_all_inputs();
         self.overlay.phase = OverlayPhase::Offline;
-        self.overlay.input_delay = self.config.input_delay;
-        self.overlay.stalled = false;
-        self.overlay.desync_frame = None;
+        self.overlay.waiting_for_video = false;
         if let Some(err) = error {
             self.overlay.error_message = Some(err);
             self.overlay.menu_open = true;
         }
     }
-}
-
-fn generate_seed() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0x5EED_CAFE_BABE_0001)
 }

@@ -1,7 +1,8 @@
 use bvn_net::{NetworkTelemetry, PathKind};
-use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
-use bvn_runtime::{KeyAction, KeyBindingSet, LogicalKey};
+use bvn_runtime::{KeyAction, KeyBindingSet, LogicalKey, RenderQuality};
 use egui::{Align2, Color32, RichText, Stroke};
+
+use crate::config::{MAX_JPEG_QUALITY, MIN_JPEG_QUALITY};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayPhase {
@@ -9,9 +10,8 @@ pub enum OverlayPhase {
     HostingBinding,
     HostingWaiting { ticket: String },
     Joining,
-    SwfTransferPrompt { size: u64, blake3: [u8; 32] },
-    SwfTransferring { received_bytes: u64, total_bytes: u64 },
-    InMatch,
+    HostingStreaming,
+    GuestViewing,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,11 +19,9 @@ pub enum OverlayAction {
     PlayOffline,
     HostRoom,
     JoinRoom(String),
-    ConfirmSwfTransfer,
-    CancelSwfTransfer,
-    SetInputDelay(u8),
+    SetJpegQuality(u8),
+    SetRenderQuality(RenderQuality),
     UpdateP1Binding(KeyAction, LogicalKey),
-    ResyncMatch,
     Disconnect,
     PickSwf,
 }
@@ -33,31 +31,42 @@ pub struct OverlayState {
     pub phase: OverlayPhase,
     pub menu_open: bool,
     pub show_hud: bool,
-    pub input_delay: u8,
+    pub jpeg_quality: u8,
+    pub render_quality: RenderQuality,
+    pub fps: f32,
+    pub frame_ms: f32,
+    pub rss_mb: u32,
     pub join_ticket_input: String,
     pub telemetry: NetworkTelemetry,
-    pub stalled: bool,
-    pub desync_frame: Option<u32>,
+    pub waiting_for_video: bool,
     pub error_message: Option<String>,
     pub waiting_rebind: Option<KeyAction>,
     pub show_keybinds: bool,
 }
 
 impl OverlayState {
-    pub fn new(input_delay: u8, show_hud: bool, menu_open: bool) -> Self {
+    pub fn new(
+        jpeg_quality: u8,
+        render_quality: RenderQuality,
+        show_hud: bool,
+        menu_open: bool,
+    ) -> Self {
         Self {
             phase: OverlayPhase::Offline,
             menu_open,
             show_hud,
-            input_delay,
+            jpeg_quality,
+            render_quality,
+            fps: 0.0,
+            frame_ms: 0.0,
+            rss_mb: 0,
             join_ticket_input: String::new(),
             telemetry: NetworkTelemetry {
                 path_kind: PathKind::Unknown,
                 rtt_ms: 0,
                 packets_lost: 0,
             },
-            stalled: false,
-            desync_frame: None,
+            waiting_for_video: false,
             error_message: None,
             waiting_rebind: None,
             show_keybinds: false,
@@ -77,18 +86,18 @@ pub fn draw_overlay(
         draw_corner_hud(state, ctx);
     }
 
-    if state.stalled && matches!(state.phase, OverlayPhase::InMatch) {
-        egui::Area::new(egui::Id::unique("bvn_stall_banner"))
+    if state.waiting_for_video && matches!(state.phase, OverlayPhase::GuestViewing) {
+        egui::Area::new(egui::Id::unique("bvn_wait_video_banner"))
             .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 28.0))
             .show(ctx, |ui| {
                 egui::Frame::window(ui.style())
                     .fill(Color32::from_rgba_unmultiplied(24, 24, 30, 235))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(240, 180, 60)))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(120, 170, 245)))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.colored_label(
-                                Color32::from_rgb(255, 200, 80),
-                                "Waiting for opponent...",
+                                Color32::from_rgb(170, 210, 255),
+                                "Waiting for Host video stream...",
                             );
                             if ui.button("Disconnect").clicked() {
                                 actions.push(OverlayAction::Disconnect);
@@ -98,90 +107,17 @@ pub fn draw_overlay(
             });
     }
 
-    if let Some(frame) = state.desync_frame {
-        egui::Area::new(egui::Id::unique("bvn_desync_banner"))
-            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 64.0))
-            .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(Color32::from_rgba_unmultiplied(50, 16, 20, 240))
-                    .stroke(Stroke::new(1.5, Color32::from_rgb(235, 75, 75)))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.colored_label(
-                                Color32::from_rgb(255, 110, 110),
-                                format!("DESYNC DETECTED (frame {frame})"),
-                            );
-                            if ui.button("Resync Match").clicked() {
-                                actions.push(OverlayAction::ResyncMatch);
-                            }
-                        });
-                    });
-            });
-    }
-
-    match &state.phase {
-        OverlayPhase::SwfTransferPrompt { size, blake3 } => {
-            let size_mib = *size as f64 / (1024.0 * 1024.0);
-            let hash_prefix: String = blake3.iter().take(6).map(|b| format!("{b:02x}")).collect();
-            egui::Window::new("Sync game.swf from Host")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Host uses Bleach vs Naruto 3.3 ({size_mib:.1} MiB, BLAKE3 {hash_prefix}...)."
-                    ));
-                    ui.label("Download and cache locally from Host via P2P to match?");
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Download & Join").clicked() {
-                            actions.push(OverlayAction::ConfirmSwfTransfer);
-                        }
-                        if ui.button("Cancel").clicked() {
-                            actions.push(OverlayAction::CancelSwfTransfer);
-                        }
-                    });
-                });
-        }
-        OverlayPhase::SwfTransferring {
-            received_bytes,
-            total_bytes,
-        } => {
-            let frac = if *total_bytes == 0 {
-                0.0
-            } else {
-                (*received_bytes as f32 / *total_bytes as f32).clamp(0.0, 1.0)
-            };
-            egui::Window::new("Downloading game.swf via P2P")
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
-                    ui.add(egui::ProgressBar::new(frac).show_percentage());
-                    ui.label(format!(
-                        "{:.1} / {:.1} MiB",
-                        *received_bytes as f64 / (1024.0 * 1024.0),
-                        *total_bytes as f64 / (1024.0 * 1024.0),
-                    ));
-                    if ui.button("Cancel").clicked() {
-                        actions.push(OverlayAction::CancelSwfTransfer);
-                    }
-                });
-        }
-        _ => {}
-    }
-
     if state.menu_open {
         egui::Window::new("Bleach vs Naruto 3.3 — P2P")
             .collapsible(false)
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .max_width(420.0)
+            .max_width(430.0)
             .show(ctx, |ui| {
                 if !has_swf {
                     ui.colored_label(
                         Color32::from_rgb(255, 190, 90),
-                        "No local game.swf loaded (you can pick one or join a Host to receive it).",
+                        "No local game.swf loaded (Host needs game.swf; Guest can join without it).",
                     );
                     if ui.button("Select game.swf...").clicked() {
                         actions.push(OverlayAction::PickSwf);
@@ -197,7 +133,7 @@ pub fn draw_overlay(
                 match &state.phase {
                     OverlayPhase::Offline => {
                         ui.horizontal(|ui| {
-                            if ui.button("Play Offline").clicked() {
+                            if has_swf && ui.button("Play Offline").clicked() {
                                 actions.push(OverlayAction::PlayOffline);
                             }
                             if ui.button("Host Room").clicked() {
@@ -210,7 +146,7 @@ pub fn draw_overlay(
                             ui.add(
                                 egui::TextEdit::singleline(&mut state.join_ticket_input)
                                     .hint_text("endpoint1...")
-                                    .desired_width(290.0),
+                                    .desired_width(300.0),
                             );
                             if ui.button("Join").clicked() {
                                 actions.push(OverlayAction::JoinRoom(
@@ -228,7 +164,11 @@ pub fn draw_overlay(
                     OverlayPhase::HostingWaiting { ticket } => {
                         ui.label("Share this Room Code with your opponent:");
                         let mut ro = ticket.clone();
-                        ui.add(egui::TextEdit::multiline(&mut ro).desired_rows(3).desired_width(390.0));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ro)
+                                .desired_rows(3)
+                                .desired_width(390.0),
+                        );
                         ui.horizontal(|ui| {
                             if ui.button("Copy Room Code").clicked() {
                                 ctx.copy_text(ticket.clone());
@@ -244,42 +184,59 @@ pub fn draw_overlay(
                             actions.push(OverlayAction::Disconnect);
                         }
                     }
-                    OverlayPhase::InMatch => {
+                    OverlayPhase::HostingStreaming => {
                         ui.label(
-                            RichText::new("Online Match Active (P2P Lockstep)")
+                            RichText::new("Hosting Online P2P Stream (You = P1, Guest = P2)")
                                 .color(Color32::from_rgb(120, 235, 160)),
                         );
-                        ui.small("Tip: Navigate BVN menus with keyboard (WASD + J/Enter) so both players stay in sync.");
-                        ui.horizontal(|ui| {
-                            if ui.button("Resync Match").clicked() {
-                                actions.push(OverlayAction::ResyncMatch);
-                            }
-                            if ui.button("Disconnect").clicked() {
-                                actions.push(OverlayAction::Disconnect);
-                            }
-                        });
+                        ui.small("Tip: Pick 2P VS mode inside BVN; Guest's WASD + JKL UIO controls Player 2.");
+                        if ui.button("Disconnect").clicked() {
+                            actions.push(OverlayAction::Disconnect);
+                        }
                     }
-                    OverlayPhase::SwfTransferPrompt { .. }
-                    | OverlayPhase::SwfTransferring { .. } => {
-                        ui.label("Transferring SWF...");
+                    OverlayPhase::GuestViewing => {
+                        ui.label(
+                            RichText::new("Connected to Host P2P Stream (You = Player 2)")
+                                .color(Color32::from_rgb(120, 235, 160)),
+                        );
+                        ui.small("Your local P1 keys (WASD + JKL UIO) control Player 2 in real time.");
+                        if ui.button("Disconnect").clicked() {
+                            actions.push(OverlayAction::Disconnect);
+                        }
                     }
                 }
 
                 ui.separator();
-                let mut delay = state.input_delay;
+                if !matches!(state.phase, OverlayPhase::GuestViewing) {
+                    ui.horizontal(|ui| {
+                        ui.label("Stage Quality:");
+                        for q in RenderQuality::ALL {
+                            if ui
+                                .selectable_label(state.render_quality == q, q.label())
+                                .clicked()
+                                && state.render_quality != q
+                            {
+                                state.render_quality = q;
+                                actions.push(OverlayAction::SetRenderQuality(q));
+                            }
+                        }
+                    });
+                }
+
+                let mut quality = state.jpeg_quality;
                 if ui
                     .add_enabled(
-                        !matches!(state.phase, OverlayPhase::InMatch),
-                        egui::Slider::new(&mut delay, MIN_INPUT_DELAY..=MAX_INPUT_DELAY)
-                            .text("Input Delay (frames)"),
+                        !matches!(state.phase, OverlayPhase::GuestViewing),
+                        egui::Slider::new(&mut quality, MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY)
+                            .text("Host Stream Quality (%)"),
                     )
                     .changed()
                 {
-                    actions.push(OverlayAction::SetInputDelay(delay));
+                    actions.push(OverlayAction::SetJpegQuality(quality));
                 }
 
                 ui.checkbox(&mut state.show_hud, "Show Corner HUD (F2)");
-                ui.checkbox(&mut state.show_keybinds, "Configure Online / P1 Keybinds");
+                ui.checkbox(&mut state.show_keybinds, "Configure Local Keybinds");
 
                 if state.show_keybinds {
                     ui.separator();
@@ -308,21 +265,30 @@ pub fn draw_overlay(
 }
 
 fn draw_corner_hud(state: &OverlayState, ctx: &egui::Context) {
-    let text = match state.phase {
-        OverlayPhase::InMatch => {
-            let path = match state.telemetry.path_kind {
-                PathKind::Direct => "Direct P2P",
-                PathKind::Relayed => "Relayed",
-                PathKind::Unknown => "Connecting",
-            };
-            format!(
-                "{path} | {}ms | Delay {}f | F1 Menu",
-                state.telemetry.rtt_ms, state.input_delay
-            )
+    let path = match state.telemetry.path_kind {
+        PathKind::Direct => "Direct P2P",
+        PathKind::Relayed => "Relayed",
+        PathKind::Unknown => "Connecting",
+    };
+    let perf = if state.fps > 0.0 {
+        if state.rss_mb > 0 {
+            format!(" | {:.0}fps {:.1}ms | {}MB", state.fps, state.frame_ms, state.rss_mb)
+        } else {
+            format!(" | {:.0}fps {:.1}ms", state.fps, state.frame_ms)
         }
-        OverlayPhase::HostingWaiting { .. } => "Hosting | Waiting... | F1 Menu".to_string(),
-        OverlayPhase::Joining => "Joining P2P... | F1 Menu".to_string(),
-        _ => "Offline | F1 Menu | F2 HUD".to_string(),
+    } else {
+        String::new()
+    };
+    let text = match state.phase {
+        OverlayPhase::HostingStreaming => {
+            format!("Host {path} | {}ms{perf} | F1 Menu", state.telemetry.rtt_ms)
+        }
+        OverlayPhase::GuestViewing => {
+            format!("Guest {path} | {}ms{perf} | F1 Menu", state.telemetry.rtt_ms)
+        }
+        OverlayPhase::HostingWaiting { .. } => format!("Hosting | Waiting...{perf} | F1 Menu"),
+        OverlayPhase::Joining => format!("Joining P2P...{perf} | F1 Menu"),
+        _ => format!("Offline{perf} | F1 Menu | F2 HUD"),
     };
 
     egui::Area::new(egui::Id::unique("bvn_corner_hud"))

@@ -104,6 +104,14 @@ pub enum ControlMessage {
         digest: u64,
     },
     ResyncRequest,
+    StreamHello {
+        protocol_version: u16,
+        width: u16,
+        height: u16,
+        fps: u8,
+        jpeg_quality: u8,
+    },
+    StreamReady,
     Disconnect {
         reason: String,
     },
@@ -137,6 +145,61 @@ impl InputDatagram {
     }
 
     /// Deserializes an input datagram from `bytes`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        postcard::from_bytes(bytes).map_err(WireError::Decode)
+    }
+}
+
+/// 60 Hz Guest input packet sent over unreliable QUIC datagram to Host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestInputDatagram {
+    pub seq: u32,
+    pub mask: u16,
+}
+
+impl GuestInputDatagram {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        postcard::from_bytes(bytes).map_err(WireError::Decode)
+    }
+}
+
+/// Encoded JPEG frame sent from Host to Guest over an independent QUIC uni-stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFramePacket {
+    pub seq: u32,
+    pub width: u16,
+    pub height: u16,
+    pub jpeg: Vec<u8>,
+}
+
+impl VideoFramePacket {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        postcard::from_bytes(bytes).map_err(WireError::Decode)
+    }
+}
+
+/// PCM i16-LE audio chunk sent from Host to Guest over an independent QUIC uni-stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioChunkPacket {
+    pub seq: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub pcm_i16_le: Vec<u8>,
+}
+
+impl AudioChunkPacket {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        Ok(postcard::to_allocvec(self)?)
+    }
+
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         postcard::from_bytes(bytes).map_err(WireError::Decode)
     }

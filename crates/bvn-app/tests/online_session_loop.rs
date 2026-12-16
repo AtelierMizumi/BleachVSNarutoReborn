@@ -3,37 +3,41 @@ use std::time::{Duration, Instant};
 use bvn_app::app::OnlineController;
 use bvn_app::config::AppConfig;
 use bvn_app::overlay::{OverlayAction, OverlayPhase};
-use bvn_protocol::{BvnInputMask, ControlMessage, StepDecision};
-use bvn_runtime::{GameRuntime, RuntimeError, RuntimeMode};
+use bvn_protocol::BvnInputMask;
+use bvn_runtime::{FrameCaptureSender, GameRuntime, RuntimeError, RuntimeMode};
 use tempfile::tempdir;
 
 struct FakeRuntime {
-    ticks: u32,
     last_p1: BvnInputMask,
     last_p2: BvnInputMask,
-    force_digest_override: Option<u64>,
+    capture_slot: std::sync::Mutex<Option<FrameCaptureSender>>,
 }
 
 impl FakeRuntime {
     fn new() -> Self {
         Self {
-            ticks: 0,
             last_p1: BvnInputMask::empty(),
             last_p2: BvnInputMask::empty(),
-            force_digest_override: None,
+            capture_slot: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn emit_synthetic_frame(&self, w: u16, h: u16) {
+        if let Ok(guard) = self.capture_slot.lock()
+            && let Some(tx) = guard.as_ref()
+        {
+            let rgba = vec![128u8; w as usize * h as usize * 4];
+            let _ = tx.try_send((rgba, w, h));
         }
     }
 }
 
 impl GameRuntime for FakeRuntime {
     fn load_swf(&mut self, _swf_bytes: &[u8], _mode: RuntimeMode) -> Result<(), RuntimeError> {
-        self.ticks = 0;
         Ok(())
     }
 
     fn reset_match(&mut self, _rng_seed: u64) -> Result<(), RuntimeError> {
-        self.ticks = 0;
-        self.force_digest_override = None;
         Ok(())
     }
 
@@ -42,17 +46,21 @@ impl GameRuntime for FakeRuntime {
         self.last_p2 = p2;
     }
 
-    fn tick_fixed(&mut self) {
-        self.ticks += 1;
-    }
+    fn tick_fixed(&mut self) {}
 
     fn state_digest(&self) -> u64 {
-        self.force_digest_override.unwrap_or(self.ticks as u64 ^ 0xCAFE)
+        0x1234
     }
 
     fn release_all_inputs(&mut self) {
         self.last_p1 = BvnInputMask::empty();
         self.last_p2 = BvnInputMask::empty();
+    }
+
+    fn enable_frame_capture(&self, tx: Option<FrameCaptureSender>) {
+        if let Ok(mut guard) = self.capture_slot.lock() {
+            *guard = tx;
+        }
     }
 }
 
@@ -70,7 +78,6 @@ fn ui_invalid_ticket_surfaces_error() {
         rt.handle().clone(),
         FakeRuntime::new(),
         Some(swf_path),
-        dir.path().join("cache.swf"),
         AppConfig::default(),
     );
 
@@ -81,30 +88,33 @@ fn ui_invalid_ticket_surfaces_error() {
     ctrl.handle_action(OverlayAction::JoinRoom("not-a-valid-ticket".to_string()));
     assert!(ctrl.state().error_message.is_some());
     assert!(matches!(ctrl.state().phase, OverlayPhase::Offline));
+    assert!(
+        !ctrl.has_remote_audio(),
+        "RemoteAudioPlayer must not be created eagerly in Offline mode"
+    );
 }
 
 #[test]
-fn two_peer_session_controller_reaches_ready_and_steps() {
+fn host_stream_controller_sends_video_and_receives_guest_input() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .unwrap();
     let dir = tempdir().unwrap();
-    let swf_path = dir.path().join("game.swf");
-    std::fs::write(&swf_path, b"FWS-shared-bvn33-test-swf").unwrap();
+    let host_swf = dir.path().join("game.swf");
+    std::fs::write(&host_swf, b"FWS-host-only-swf").unwrap();
 
+    // Host has game.swf; Guest has NO local SWF at all!
     let mut host = OnlineController::new(
         rt.handle().clone(),
         FakeRuntime::new(),
-        Some(swf_path.clone()),
-        dir.path().join("host_cache.swf"),
+        Some(host_swf),
         AppConfig::default(),
     );
     let mut guest = OnlineController::new(
         rt.handle().clone(),
         FakeRuntime::new(),
-        Some(swf_path),
-        dir.path().join("guest_cache.swf"),
+        None,
         AppConfig::default(),
     );
 
@@ -125,97 +135,49 @@ fn two_peer_session_controller_reaches_ready_and_steps() {
     while Instant::now() < deadline {
         host.step(BvnInputMask::empty(), now_ms);
         guest.step(BvnInputMask::empty(), now_ms);
-        if matches!(host.state().phase, OverlayPhase::InMatch)
-            && matches!(guest.state().phase, OverlayPhase::InMatch)
+        if matches!(host.state().phase, OverlayPhase::HostingStreaming)
+            && matches!(guest.state().phase, OverlayPhase::GuestViewing)
         {
             break;
         }
         now_ms += 16;
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(matches!(host.state().phase, OverlayPhase::InMatch));
-    assert!(matches!(guest.state().phase, OverlayPhase::InMatch));
+    assert!(matches!(host.state().phase, OverlayPhase::HostingStreaming));
+    assert!(matches!(guest.state().phase, OverlayPhase::GuestViewing));
 
-    // Step 65 frames cleanly in lockstep
-    let mut host_steps = 0u32;
-    let mut guest_steps = 0u32;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while (host_steps < 65 || guest_steps < 65) && Instant::now() < deadline {
-        if let Some(StepDecision::Step { .. }) = host.step(BvnInputMask::ATTACK, now_ms) {
-            host_steps += 1;
-        }
-        if let Some(StepDecision::Step { .. }) = guest.step(BvnInputMask::JUMP, now_ms) {
-            guest_steps += 1;
-        }
-        now_ms += 16;
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    assert!(host_steps >= 65);
-    assert!(guest_steps >= 65);
-    assert!(host.state().desync_frame.is_none());
-
-    // Simulate a checksum mismatch from remote -> DESYNC DETECTED, then Host ResyncMatch
-    host.inject_control_for_test(ControlMessage::SyncChecksum {
-        epoch: 0,
-        frame: 120,
-        digest: 0x1111,
-    });
-    host.runtime_mut().force_digest_override = Some(0x9999);
-    host.record_local_checksum_for_test(120);
-    assert_eq!(host.state().desync_frame, Some(120));
-
-    host.handle_action(OverlayAction::ResyncMatch);
-    assert!(host.state().desync_frame.is_none());
-
-    // Pump both so Guest receives Host's authoritative SessionStart(epoch=1)
+    // Host emits a captured 800x600 RGBA frame -> Guest receives & decodes it
+    host.runtime().emit_synthetic_frame(800, 600);
+    let mut decoded_frame = None;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        host.step(BvnInputMask::empty(), now_ms);
-        guest.step(BvnInputMask::empty(), now_ms);
-        if host.epoch_for_test() == Some(1) && guest.epoch_for_test() == Some(1) {
+        host.step(BvnInputMask::LEFT, now_ms);
+        guest.step(BvnInputMask::ATTACK, now_ms);
+        if let Some(frame) = guest.take_latest_remote_frame() {
+            decoded_frame = Some(frame);
             break;
         }
         now_ms += 16;
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(host.epoch_for_test(), Some(1));
-    assert_eq!(guest.epoch_for_test(), Some(1));
+    let (rgba, w, h) = decoded_frame.expect("Guest should receive decoded 800x600 video frame");
+    assert_eq!((w, h), (800, 600));
+    assert_eq!(rgba.len(), 800 * 600 * 4);
+
+    // Host receives Guest's ATTACK input and applies it to P2 slot
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        host.step(BvnInputMask::LEFT, now_ms);
+        guest.step(BvnInputMask::ATTACK, now_ms);
+        if host.runtime().last_p2 == BvnInputMask::ATTACK {
+            break;
+        }
+        now_ms += 16;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.runtime().last_p1, BvnInputMask::LEFT);
+    assert_eq!(host.runtime().last_p2, BvnInputMask::ATTACK);
 
     host.handle_action(OverlayAction::Disconnect);
     guest.handle_action(OverlayAction::Disconnect);
-}
-
-#[test]
-fn wait_for_remote_does_not_clobber_runtime_inputs_or_run_ahead() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let dir = tempdir().unwrap();
-    let swf_path = dir.path().join("game.swf");
-    std::fs::write(&swf_path, b"FWS-wait-test").unwrap();
-
-    let mut host = OnlineController::new(
-        rt.handle().clone(),
-        FakeRuntime::new(),
-        Some(swf_path),
-        dir.path().join("cache.swf"),
-        AppConfig::default(),
-    );
-    host.start_offline_or_test_online(bvn_protocol::PlayerRole::HostP1, 42, 3);
-
-    // Step initial 3 empty frames + hold ATTACK
-    for f in 0..3u64 {
-        assert!(matches!(host.step(BvnInputMask::ATTACK, f * 16), Some(StepDecision::Step { .. })));
-    }
-    // Now waiting for remote for 30 ticks while holding ATTACK:
-    // 1) next_local_target must NOT run away beyond current_frame + input_delay
-    // 2) runtime last_p1 must remain untouched (no spurious release_all_inputs)
-    for f in 3..33u64 {
-        let _ = host.step(BvnInputMask::ATTACK, f * 16);
-    }
-    assert!(
-        host.lockstep_next_target_for_test().unwrap() <= 6,
-        "next_local_target ran away while WaitForRemote"
-    );
 }

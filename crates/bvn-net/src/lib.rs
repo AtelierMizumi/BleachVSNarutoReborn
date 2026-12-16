@@ -4,7 +4,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bvn_protocol::{ControlMessage, InputDatagram, WireError};
+use bvn_protocol::{
+    AudioChunkPacket, ControlMessage, GuestInputDatagram, InputDatagram, VideoFramePacket,
+    WireError,
+};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
@@ -18,6 +21,12 @@ pub const BVN_ALPN: &[u8] = b"bvn-reborn/1";
 const STREAM_KIND_CONTROL: u8 = 0x01;
 const STREAM_KIND_SWF: u8 = 0x02;
 const STREAM_KIND_INPUT_FALLBACK: u8 = 0x03;
+const STREAM_KIND_VIDEO: u8 = 0x04;
+const STREAM_KIND_AUDIO: u8 = 0x05;
+const STREAM_KIND_GUEST_INPUT_FALLBACK: u8 = 0x06;
+
+const DATAGRAM_KIND_LOCKSTEP: u8 = 0x01;
+const DATAGRAM_KIND_GUEST_INPUT: u8 = 0x02;
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -57,6 +66,9 @@ pub struct NetworkTelemetry {
 pub enum NetCommand {
     SendControl(ControlMessage),
     SendInput(InputDatagram),
+    SendGuestInput(GuestInputDatagram),
+    SendVideoFrame(VideoFramePacket),
+    SendAudioChunk(AudioChunkPacket),
     SendSwfFile(PathBuf),
     AcceptSwfTransfer {
         dest_path: PathBuf,
@@ -73,6 +85,7 @@ pub enum NetEvent {
     },
     Control(ControlMessage),
     Input(InputDatagram),
+    GuestInput(GuestInputDatagram),
     SwfProgress {
         received_bytes: u64,
         total_bytes: u64,
@@ -99,6 +112,8 @@ pub struct PeerSession {
     cmd_tx: mpsc::Sender<NetCommand>,
     reliable_event_rx: mpsc::UnboundedReceiver<NetEvent>,
     unreliable_event_rx: mpsc::Receiver<NetEvent>,
+    video_rx: mpsc::Receiver<VideoFramePacket>,
+    audio_rx: mpsc::Receiver<AudioChunkPacket>,
     rt_handle: tokio::runtime::Handle,
     endpoint: Arc<Endpoint>,
     tasks: Vec<AbortHandle>,
@@ -118,6 +133,14 @@ impl PeerSession {
             return Some(ev);
         }
         self.unreliable_event_rx.try_recv().ok()
+    }
+
+    pub fn try_recv_video(&mut self) -> Option<VideoFramePacket> {
+        self.video_rx.try_recv().ok()
+    }
+
+    pub fn try_recv_audio(&mut self) -> Option<AudioChunkPacket> {
+        self.audio_rx.try_recv().ok()
     }
 
     pub fn ticket(&self) -> &str {
@@ -281,6 +304,8 @@ fn spawn_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(512);
     let (reliable_tx, reliable_event_rx) = mpsc::unbounded_channel::<NetEvent>();
     let (unreliable_tx, unreliable_event_rx) = mpsc::channel::<NetEvent>(256);
+    let (video_tx, video_rx) = mpsc::channel::<VideoFramePacket>(8);
+    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunkPacket>(32);
 
     let peer_ticket =
         EndpointTicket::new(iroh::EndpointAddr::new(conn.remote_id())).encode_string();
@@ -290,7 +315,7 @@ fn spawn_session(
     let swf_plan_rx = Arc::new(tokio::sync::Mutex::new(swf_plan_rx));
     let mut tasks = Vec::with_capacity(5);
 
-    // Outbound command pump (control, datagram inputs, SWF sender).
+    // Outbound command pump.
     let conn_out = conn.clone();
     let rel_tx_out = reliable_tx.clone();
     let endpoint_out = Arc::clone(&endpoint);
@@ -306,27 +331,44 @@ fn spawn_session(
                                 break;
                             }
                         }
-                        NetCommand::SendInput(datagram) => match datagram.encode() {
-                            Ok(bytes) => {
-                                if conn_out.max_datagram_size().is_some() {
-                                    if let Err(err) = conn_out.send_datagram(bytes.clone().into()) {
-                                        tracing::debug!(
-                                            "datagram send failed ({err}), falling back to uni stream"
-                                        );
-                                        let conn_fb = conn_out.clone();
-                                        tokio::spawn(async move {
-                                            let _ = send_input_uni(&conn_fb, &bytes).await;
-                                        });
-                                    }
-                                } else {
-                                    let conn_fb = conn_out.clone();
-                                    tokio::spawn(async move {
-                                        let _ = send_input_uni(&conn_fb, &bytes).await;
-                                    });
-                                }
+                        NetCommand::SendInput(datagram) => {
+                            if let Ok(encoded) = datagram.encode() {
+                                let mut payload = Vec::with_capacity(1 + encoded.len());
+                                payload.push(DATAGRAM_KIND_LOCKSTEP);
+                                payload.extend_from_slice(&encoded);
+                                send_datagram_or_uni(&conn_out, payload, STREAM_KIND_INPUT_FALLBACK);
                             }
-                            Err(err) => tracing::warn!("failed to encode input datagram: {err}"),
-                        },
+                        }
+                        NetCommand::SendGuestInput(datagram) => {
+                            if let Ok(encoded) = datagram.encode() {
+                                let mut payload = Vec::with_capacity(1 + encoded.len());
+                                payload.push(DATAGRAM_KIND_GUEST_INPUT);
+                                payload.extend_from_slice(&encoded);
+                                send_datagram_or_uni(
+                                    &conn_out,
+                                    payload,
+                                    STREAM_KIND_GUEST_INPUT_FALLBACK,
+                                );
+                            }
+                        }
+                        NetCommand::SendVideoFrame(pkt) => {
+                            if let Ok(encoded) = pkt.encode() {
+                                let conn_vid = conn_out.clone();
+                                tokio::spawn(async move {
+                                    let _ = send_tagged_uni(&conn_vid, STREAM_KIND_VIDEO, &encoded)
+                                        .await;
+                                });
+                            }
+                        }
+                        NetCommand::SendAudioChunk(pkt) => {
+                            if let Ok(encoded) = pkt.encode() {
+                                let conn_aud = conn_out.clone();
+                                tokio::spawn(async move {
+                                    let _ = send_tagged_uni(&conn_aud, STREAM_KIND_AUDIO, &encoded)
+                                        .await;
+                                });
+                            }
+                        }
                         NetCommand::SendSwfFile(path) => {
                             let conn_swf = conn_out.clone();
                             let ev_tx = rel_tx_out.clone();
@@ -414,15 +456,28 @@ fn spawn_session(
         rt_handle
             .spawn(async move {
                 while let Ok(bytes) = conn_dgram.read_datagram().await {
-                    if let Ok(pkt) = InputDatagram::decode(&bytes) {
-                        let _ = unrel_tx_dgram.try_send(NetEvent::Input(pkt));
+                    let Some((&tag, rest)) = bytes.split_first() else {
+                        continue;
+                    };
+                    match tag {
+                        DATAGRAM_KIND_LOCKSTEP => {
+                            if let Ok(pkt) = InputDatagram::decode(rest) {
+                                let _ = unrel_tx_dgram.try_send(NetEvent::Input(pkt));
+                            }
+                        }
+                        DATAGRAM_KIND_GUEST_INPUT => {
+                            if let Ok(pkt) = GuestInputDatagram::decode(rest) {
+                                let _ = unrel_tx_dgram.try_send(NetEvent::GuestInput(pkt));
+                            }
+                        }
+                        _ => {}
                     }
                 }
             })
             .abort_handle(),
     );
 
-    // Inbound unidirectional stream reader (spawn per stream so streams cannot block each other).
+    // Inbound unidirectional stream reader.
     let conn_uni = conn.clone();
     let rel_tx_uni = reliable_tx;
     let unrel_tx_uni = unreliable_tx.clone();
@@ -433,6 +488,8 @@ fn spawn_session(
                     let plan_rx = Arc::clone(&swf_plan_rx);
                     let rel_tx = rel_tx_uni.clone();
                     let unrel_tx = unrel_tx_uni.clone();
+                    let vid_tx = video_tx.clone();
+                    let aud_tx = audio_tx.clone();
                     tokio::spawn(async move {
                         let mut kind = [0u8; 1];
                         if recv.read_exact(&mut kind).await.is_err() {
@@ -485,6 +542,27 @@ fn spawn_session(
                                     && let Ok(pkt) = InputDatagram::decode(&buf)
                                 {
                                     let _ = unrel_tx.try_send(NetEvent::Input(pkt));
+                                }
+                            }
+                            STREAM_KIND_GUEST_INPUT_FALLBACK => {
+                                if let Ok(buf) = recv.read_to_end(1024).await
+                                    && let Ok(pkt) = GuestInputDatagram::decode(&buf)
+                                {
+                                    let _ = unrel_tx.try_send(NetEvent::GuestInput(pkt));
+                                }
+                            }
+                            STREAM_KIND_VIDEO => {
+                                if let Ok(buf) = recv.read_to_end(2 * 1024 * 1024).await
+                                    && let Ok(pkt) = VideoFramePacket::decode(&buf)
+                                {
+                                    let _ = vid_tx.try_send(pkt);
+                                }
+                            }
+                            STREAM_KIND_AUDIO => {
+                                if let Ok(buf) = recv.read_to_end(256 * 1024).await
+                                    && let Ok(pkt) = AudioChunkPacket::decode(&buf)
+                                {
+                                    let _ = aud_tx.try_send(pkt);
                                 }
                             }
                             _ => {}
@@ -540,11 +618,41 @@ fn spawn_session(
         cmd_tx,
         reliable_event_rx,
         unreliable_event_rx,
+        video_rx,
+        audio_rx,
         rt_handle,
         endpoint,
         tasks,
         shut_down: false,
     }
+}
+
+fn send_datagram_or_uni(conn: &Connection, tagged_payload: Vec<u8>, fallback_stream_kind: u8) {
+    if conn.max_datagram_size().is_some()
+        && conn.send_datagram(tagged_payload.clone().into()).is_ok()
+    {
+        return;
+    }
+    let conn_fb = conn.clone();
+    tokio::spawn(async move {
+        let payload = &tagged_payload[1..];
+        let _ = send_tagged_uni(&conn_fb, fallback_stream_kind, payload).await;
+    });
+}
+
+async fn send_tagged_uni(conn: &Connection, kind: u8, payload: &[u8]) -> Result<(), NetError> {
+    let mut send = conn
+        .open_uni()
+        .await
+        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
+    send.write_all(&[kind])
+        .await
+        .map_err(std::io::Error::other)?;
+    send.write_all(payload)
+        .await
+        .map_err(std::io::Error::other)?;
+    send.finish().map_err(std::io::Error::other)?;
+    Ok(())
 }
 
 async fn write_control_frame(send: &mut SendStream, msg: &ControlMessage) -> Result<(), NetError> {
@@ -578,19 +686,4 @@ async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<ControlMessa
         .await
         .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
     Ok(Some(ControlMessage::decode(&payload)?))
-}
-
-async fn send_input_uni(conn: &Connection, payload: &[u8]) -> Result<(), NetError> {
-    let mut send = conn
-        .open_uni()
-        .await
-        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
-    send.write_all(&[STREAM_KIND_INPUT_FALLBACK])
-        .await
-        .map_err(std::io::Error::other)?;
-    send.write_all(payload)
-        .await
-        .map_err(std::io::Error::other)?;
-    send.finish().map_err(std::io::Error::other)?;
-    Ok(())
 }

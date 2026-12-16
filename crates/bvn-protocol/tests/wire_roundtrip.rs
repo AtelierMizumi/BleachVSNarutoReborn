@@ -1,4 +1,7 @@
-use bvn_protocol::{BvnInputMask, ControlMessage, InputDatagram, WireError};
+use bvn_protocol::{
+    AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, InputDatagram,
+    VideoFramePacket, WireError,
+};
 
 #[test]
 fn input_mask_bitflags_set_clear_and_truncate() {
@@ -64,6 +67,14 @@ fn control_message_postcard_roundtrip() {
             digest: 0x0123_4567_89AB_CDEF,
         },
         ControlMessage::ResyncRequest,
+        ControlMessage::StreamHello {
+            protocol_version: 1,
+            width: 800,
+            height: 600,
+            fps: 30,
+            jpeg_quality: 82,
+        },
+        ControlMessage::StreamReady,
         ControlMessage::Disconnect {
             reason: "opponent left".to_string(),
         },
@@ -90,4 +101,32 @@ fn input_datagram_roundtrip_and_corrupt_bytes() {
 
     let err = InputDatagram::decode(&[0xFF]).expect_err("corrupt byte must fail");
     assert!(matches!(err, WireError::Decode(_)));
+}
+
+#[test]
+fn host_stream_packets_roundtrip() {
+    let guest_in = GuestInputDatagram {
+        seq: 123,
+        mask: BvnInputMask::ATTACK.bits() | BvnInputMask::RIGHT.bits(),
+    };
+    let dec_in = GuestInputDatagram::decode(&guest_in.encode().unwrap()).unwrap();
+    assert_eq!(dec_in, guest_in);
+
+    let video = VideoFramePacket {
+        seq: 45,
+        width: 800,
+        height: 600,
+        jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+    };
+    let dec_vid = VideoFramePacket::decode(&video.encode().unwrap()).unwrap();
+    assert_eq!(dec_vid, video);
+
+    let audio = AudioChunkPacket {
+        seq: 77,
+        sample_rate: 48_000,
+        channels: 2,
+        pcm_i16_le: vec![0, 1, 2, 3, 4, 5, 6, 7],
+    };
+    let dec_aud = AudioChunkPacket::decode(&audio.encode().unwrap()).unwrap();
+    assert_eq!(dec_aud, audio);
 }
