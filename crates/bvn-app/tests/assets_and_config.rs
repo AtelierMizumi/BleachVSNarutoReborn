@@ -1,0 +1,86 @@
+use bvn_app::app::InputState;
+use bvn_app::assets;
+use bvn_app::config::AppConfig;
+use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
+use bvn_runtime::{KeyBindingSet, LogicalKey};
+use tempfile::tempdir;
+
+#[test]
+fn discover_swf_precedence_cli_then_assets_then_cache() {
+    let dir = tempdir().unwrap();
+    let cli_swf = dir.path().join("cli.swf");
+    let cwd_dir = dir.path().join("cwd");
+    let assets_dir = cwd_dir.join("assets");
+    let cache_swf = dir.path().join("cache/game.swf");
+
+    std::fs::create_dir_all(&assets_dir).unwrap();
+    std::fs::create_dir_all(cache_swf.parent().unwrap()).unwrap();
+    std::fs::write(&cli_swf, b"cli").unwrap();
+    std::fs::write(assets_dir.join("game.swf"), b"assets").unwrap();
+    std::fs::write(&cache_swf, b"cache").unwrap();
+
+    assert_eq!(
+        assets::discover_swf_with_roots(Some(&cli_swf), &cwd_dir, Some(&cache_swf)),
+        Some(cli_swf.clone())
+    );
+    assert_eq!(
+        assets::discover_swf_with_roots(None, &cwd_dir, Some(&cache_swf)),
+        Some(assets_dir.join("game.swf"))
+    );
+
+    std::fs::remove_file(assets_dir.join("game.swf")).unwrap();
+    assert_eq!(
+        assets::discover_swf_with_roots(None, &cwd_dir, Some(&cache_swf)),
+        Some(cache_swf)
+    );
+}
+
+#[test]
+fn discover_swf_missing_returns_none() {
+    let dir = tempdir().unwrap();
+    let missing_cache = dir.path().join("nonexistent/game.swf");
+    assert_eq!(
+        assets::discover_swf_with_roots(None, dir.path(), Some(&missing_cache)),
+        None
+    );
+}
+
+#[test]
+fn app_config_toml_roundtrip_and_delay_clamping() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    let mut p1_bindings = KeyBindingSet::default_p1();
+    p1_bindings.attack = LogicalKey::Z;
+    let cfg = AppConfig {
+        input_delay: 99,
+        p1_bindings,
+        show_hud: false,
+        ..Default::default()
+    };
+    cfg.save_to(&cfg_path).unwrap();
+
+    let loaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(loaded.input_delay, MAX_INPUT_DELAY);
+    assert_eq!(loaded.p1_bindings.attack, LogicalKey::Z);
+    assert!(!loaded.show_hud);
+
+    std::fs::write(&cfg_path, "input_delay = 0\nshow_hud = true\n").unwrap();
+    let clamped_low = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(clamped_low.input_delay, MIN_INPUT_DELAY);
+}
+
+#[test]
+fn focus_loss_flushes_active_keys() {
+    let mut state = InputState::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2());
+    state.handle_key_event(LogicalKey::W, true);
+    state.handle_key_event(LogicalKey::J, true);
+
+    assert!(state.held_keys().contains(&LogicalKey::W));
+    assert!(state.held_keys().contains(&LogicalKey::J));
+
+    let released = state.handle_focus_lost();
+    assert!(state.held_keys().is_empty());
+    assert_eq!(released.len(), 2);
+    assert!(released.iter().all(|k| !k.pressed));
+}

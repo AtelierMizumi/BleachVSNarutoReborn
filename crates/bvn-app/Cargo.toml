@@ -1,0 +1,38 @@
+[package]
+name = "bvn-app"
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bvn-reborn"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+blake3.workspace = true
+bvn-net = { path = "../bvn-net" }
+bvn-protocol = { path = "../bvn-protocol" }
+bvn-runtime = { path = "../bvn-runtime" }
+clap.workspace = true
+crossbeam-channel.workspace = true
+dirs.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+rfd.workspace = true
+ruffle_core.workspace = true
+ruffle_frontend_utils.workspace = true
+ruffle_render_wgpu.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

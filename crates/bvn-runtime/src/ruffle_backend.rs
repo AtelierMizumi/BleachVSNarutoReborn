@@ -1,0 +1,778 @@
+use std::borrow::Cow;
+use std::num::NonZeroU32;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use bvn_protocol::BvnInputMask;
+use chrono::{DateTime, FixedOffset, TimeZone};
+use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
+use ruffle_core::backend::locale::DeterministicLocaleBackend;
+use ruffle_core::backend::storage::{MemoryStorageBackend, StorageBackend};
+use ruffle_core::config::Letterbox;
+use ruffle_core::events::{
+    KeyDescriptor, KeyLocation, LogicalKey as RuffleLogicalKey, NamedKey, PhysicalKey, PlayerEvent,
+};
+use ruffle_core::swf::Color;
+use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::{FloatDuration, Player, PlayerBuilder, TickMode};
+use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
+use ruffle_render::backend::null::NullRenderer;
+use ruffle_render::backend::{
+    BitmapCacheEntry, Context3D, Context3DProfile, PixelBenderOutput, PixelBenderTarget,
+    RenderBackend, ShapeHandle, ViewportDimensions,
+};
+use ruffle_render::bitmap::{Bitmap, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle};
+use ruffle_render::commands::{Command, CommandList, RenderBlendMode};
+use ruffle_render::error::Error as RenderError;
+use ruffle_render::filters::Filter;
+use ruffle_render::matrix::Matrix;
+use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
+use ruffle_render::pixel_bender_support::PixelBenderShaderArgument;
+use ruffle_render::quality::StageQuality;
+use ruffle_render::shape_utils::DistilledShape;
+use ruffle_render_wgpu::backend::WgpuRenderBackend;
+use ruffle_render_wgpu::descriptors::Descriptors;
+use ruffle_render_wgpu::target::{RenderTarget, TextureTarget, TextureTargetFrame};
+use ruffle_render_wgpu::wgpu;
+
+use crate::input::{InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey};
+use crate::{GameRuntime, RuntimeError, RuntimeMode};
+
+const FIXED_FRAME_MS: f64 = 1000.0 / 60.0;
+
+type SharedTexture = Arc<Mutex<(wgpu::Texture, u32, u32)>>;
+
+#[derive(Debug)]
+struct SharedTextureTarget {
+    inner: TextureTarget,
+    shared: SharedTexture,
+}
+
+impl SharedTextureTarget {
+    fn new(device: &wgpu::Device, size: (u32, u32)) -> Result<(Self, SharedTexture), RuntimeError> {
+        let target = TextureTarget::new(device, size)
+            .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
+        let shared = Arc::new(Mutex::new((
+            target.texture.clone(),
+            target.width(),
+            target.height(),
+        )));
+        Ok((
+            Self {
+                inner: target,
+                shared: Arc::clone(&shared),
+            },
+            shared,
+        ))
+    }
+}
+
+impl RenderTarget for SharedTextureTarget {
+    type Frame = TextureTargetFrame;
+
+    fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.inner.resize(device, width, height);
+        if let Ok(mut guard) = self.shared.lock() {
+            *guard = (
+                self.inner.texture.clone(),
+                self.inner.width(),
+                self.inner.height(),
+            );
+        }
+    }
+
+    fn format(&self) -> wgpu::TextureFormat {
+        self.inner.format()
+    }
+
+    fn width(&self) -> u32 {
+        self.inner.width()
+    }
+
+    fn height(&self) -> u32 {
+        self.inner.height()
+    }
+
+    fn get_next_texture(&mut self) -> Option<Self::Frame> {
+        self.inner.get_next_texture()
+    }
+
+    fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        command_buffers: I,
+        frame: Self::Frame,
+    ) -> wgpu::SubmissionIndex {
+        self.inner.submit(device, queue, command_buffers, frame)
+    }
+}
+
+/// Wraps any `RenderBackend` and deterministically hashes every submitted frame's
+/// `CommandList` into `digest_out` without relying on heap pointer addresses.
+struct DigestingRenderer<R: RenderBackend> {
+    inner: R,
+    digest_out: Arc<AtomicU64>,
+}
+
+impl<R: RenderBackend> DigestingRenderer<R> {
+    fn new(inner: R, digest_out: Arc<AtomicU64>) -> Self {
+        Self { inner, digest_out }
+    }
+}
+
+impl<R: RenderBackend + 'static> RenderBackend for DigestingRenderer<R> {
+    fn viewport_dimensions(&self) -> ViewportDimensions {
+        self.inner.viewport_dimensions()
+    }
+
+    fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.inner.set_viewport_dimensions(dimensions);
+    }
+
+    fn register_shape(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+    ) -> ShapeHandle {
+        self.inner.register_shape(shape, bitmap_source)
+    }
+
+    fn register_shape_with_scale(
+        &mut self,
+        shape: DistilledShape,
+        bitmap_source: &dyn BitmapSource,
+        scale: f32,
+    ) -> ShapeHandle {
+        self.inner
+            .register_shape_with_scale(shape, bitmap_source, scale)
+    }
+
+    fn render_offscreen(
+        &mut self,
+        handle: BitmapHandle,
+        commands: CommandList,
+        quality: StageQuality,
+        bounds: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.inner
+            .render_offscreen(handle, commands, quality, bounds)
+    }
+
+    fn apply_filter(
+        &mut self,
+        source: BitmapHandle,
+        source_point: (u32, u32),
+        source_size: (u32, u32),
+        destination: BitmapHandle,
+        dest_point: (i32, i32),
+        filter: Filter,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.inner.apply_filter(
+            source,
+            source_point,
+            source_size,
+            destination,
+            dest_point,
+            filter,
+        )
+    }
+
+    fn is_filter_supported(&self, filter: &Filter) -> bool {
+        self.inner.is_filter_supported(filter)
+    }
+
+    fn is_offscreen_supported(&self) -> bool {
+        self.inner.is_offscreen_supported()
+    }
+
+    fn submit_frame(
+        &mut self,
+        clear: Color,
+        commands: CommandList,
+        cache_entries: Vec<BitmapCacheEntry>,
+    ) {
+        let digest = hash_frame(clear, &commands);
+        self.digest_out.store(digest, Ordering::Relaxed);
+        self.inner.submit_frame(clear, commands, cache_entries);
+    }
+
+    fn create_empty_texture(
+        &mut self,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<BitmapHandle, RenderError> {
+        self.inner.create_empty_texture(width, height)
+    }
+
+    fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, RenderError> {
+        self.inner.register_bitmap(bitmap)
+    }
+
+    fn update_texture(
+        &mut self,
+        handle: &BitmapHandle,
+        bitmap: Bitmap<'_>,
+        region: PixelRegion,
+    ) -> Result<(), RenderError> {
+        self.inner.update_texture(handle, bitmap, region)
+    }
+
+    fn create_context3d(&mut self, profile: Context3DProfile) -> Result<Box<dyn Context3D>, RenderError> {
+        self.inner.create_context3d(profile)
+    }
+
+    fn debug_info(&self) -> Cow<'static, str> {
+        self.inner.debug_info()
+    }
+
+    fn name(&self) -> &'static str {
+        self.inner.name()
+    }
+
+    fn set_quality(&mut self, quality: StageQuality) {
+        self.inner.set_quality(quality);
+    }
+
+    fn compile_pixelbender_shader(
+        &mut self,
+        shader: PixelBenderShader,
+    ) -> Result<PixelBenderShaderHandle, RenderError> {
+        self.inner.compile_pixelbender_shader(shader)
+    }
+
+    fn run_pixelbender_shader(
+        &mut self,
+        handle: PixelBenderShaderHandle,
+        arguments: &[PixelBenderShaderArgument],
+        target: &PixelBenderTarget,
+    ) -> Result<PixelBenderOutput, RenderError> {
+        self.inner
+            .run_pixelbender_shader(handle, arguments, target)
+    }
+
+    fn resolve_sync_handle(
+        &mut self,
+        handle: Box<dyn SyncHandle>,
+        with_rgba: RgbaBufRead,
+    ) -> Result<(), RenderError> {
+        self.inner.resolve_sync_handle(handle, with_rgba)
+    }
+}
+
+fn norm_f32(v: f32) -> u32 {
+    if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
+}
+
+fn hash_matrix(hasher: &mut blake3::Hasher, m: &Matrix) {
+    hasher.update(&norm_f32(m.a).to_le_bytes());
+    hasher.update(&norm_f32(m.b).to_le_bytes());
+    hasher.update(&norm_f32(m.c).to_le_bytes());
+    hasher.update(&norm_f32(m.d).to_le_bytes());
+    hasher.update(&m.tx.get().to_le_bytes());
+    hasher.update(&m.ty.get().to_le_bytes());
+}
+
+fn hash_command_list(hasher: &mut blake3::Hasher, list: &CommandList) {
+    hasher.update(&(list.commands.len() as u64).to_le_bytes());
+    for cmd in &list.commands {
+        match cmd {
+            Command::RenderBitmap {
+                transform,
+                smoothing,
+                region,
+                ..
+            } => {
+                hasher.update(&[1]);
+                hash_matrix(hasher, &transform.matrix);
+                hasher.update(&[*smoothing as u8]);
+                hasher.update(&region.x_min.to_le_bytes());
+                hasher.update(&region.y_min.to_le_bytes());
+                hasher.update(&region.x_max.to_le_bytes());
+                hasher.update(&region.y_max.to_le_bytes());
+            }
+            Command::RenderShape { transform, .. } => {
+                hasher.update(&[2]);
+                hash_matrix(hasher, &transform.matrix);
+            }
+            Command::RenderStage3D { transform, .. } => {
+                hasher.update(&[3]);
+                hash_matrix(hasher, &transform.matrix);
+            }
+            Command::DrawRect { color, matrix } => {
+                hasher.update(&[4, color.r, color.g, color.b, color.a]);
+                hash_matrix(hasher, matrix);
+            }
+            Command::DrawLine { color, matrix } => {
+                hasher.update(&[5, color.r, color.g, color.b, color.a]);
+                hash_matrix(hasher, matrix);
+            }
+            Command::DrawLineRect { color, matrix } => {
+                hasher.update(&[6, color.r, color.g, color.b, color.a]);
+                hash_matrix(hasher, matrix);
+            }
+            Command::PushMask => {
+                hasher.update(&[7]);
+            }
+            Command::ActivateMask => {
+                hasher.update(&[8]);
+            }
+            Command::DeactivateMask => {
+                hasher.update(&[9]);
+            }
+            Command::PopMask => {
+                hasher.update(&[10]);
+            }
+            Command::Blend(inner, mode) => {
+                let mode_tag = match mode {
+                    RenderBlendMode::Builtin(b) => *b as u8,
+                    RenderBlendMode::Shader(_) => 255,
+                };
+                hasher.update(&[11, mode_tag]);
+                hash_command_list(hasher, inner);
+            }
+            Command::RenderAlphaMask {
+                maskee_commands,
+                mask_commands,
+            } => {
+                hasher.update(&[12]);
+                hash_command_list(hasher, maskee_commands);
+                hash_command_list(hasher, mask_commands);
+            }
+        }
+    }
+}
+
+fn hash_frame(clear: Color, commands: &CommandList) -> u64 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&[clear.r, clear.g, clear.b, clear.a]);
+    hash_command_list(&mut hasher, commands);
+    let out = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&out.as_bytes()[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+enum BackendKind {
+    Headless,
+    Wgpu {
+        descriptors: Arc<Descriptors>,
+        shared_target: SharedTexture,
+        audio_factory: Box<dyn Fn() -> Box<dyn AudioBackend> + Send>,
+    },
+}
+
+/// Ruffle-backed `GameRuntime` supporting both headless deterministic
+/// verification and native `wgpu` rendering for `bvn-app`.
+pub struct RuffleRuntime {
+    viewport_w: u32,
+    viewport_h: u32,
+    backend_kind: BackendKind,
+    player: Option<Arc<Mutex<Player>>>,
+    swf_bytes: Option<Vec<u8>>,
+    remapper: InputRemapper,
+    last_digest: Arc<AtomicU64>,
+    digest_tick: AtomicU64,
+    tick_count: u64,
+    offline_storage_dir: Option<PathBuf>,
+}
+
+impl RuffleRuntime {
+    pub fn new_headless(viewport_w: u32, viewport_h: u32) -> Self {
+        Self {
+            viewport_w: viewport_w.max(1),
+            viewport_h: viewport_h.max(1),
+            backend_kind: BackendKind::Headless,
+            player: None,
+            swf_bytes: None,
+            remapper: InputRemapper::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2()),
+            last_digest: Arc::new(AtomicU64::new(0)),
+            digest_tick: AtomicU64::new(u64::MAX),
+            tick_count: 0,
+            offline_storage_dir: None,
+        }
+    }
+
+    pub fn new_wgpu<F>(
+        descriptors: Arc<Descriptors>,
+        viewport_w: u32,
+        viewport_h: u32,
+        offline_storage_dir: Option<PathBuf>,
+        audio_factory: F,
+    ) -> Result<Self, RuntimeError>
+    where
+        F: Fn() -> Box<dyn AudioBackend> + Send + 'static,
+    {
+        let w = viewport_w.max(1);
+        let h = viewport_h.max(1);
+        let (_, shared_target) = SharedTextureTarget::new(&descriptors.device, (w, h))?;
+        Ok(Self {
+            viewport_w: w,
+            viewport_h: h,
+            backend_kind: BackendKind::Wgpu {
+                descriptors,
+                shared_target,
+                audio_factory: Box::new(audio_factory),
+            },
+            player: None,
+            swf_bytes: None,
+            remapper: InputRemapper::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2()),
+            last_digest: Arc::new(AtomicU64::new(0)),
+            digest_tick: AtomicU64::new(u64::MAX),
+            tick_count: 0,
+            offline_storage_dir,
+        })
+    }
+
+    pub fn set_bindings(&mut self, p1: KeyBindingSet, p2: KeyBindingSet) {
+        self.remapper.update_bindings(p1, p2);
+    }
+
+    pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        let w = width.max(1);
+        let h = height.max(1);
+        self.viewport_w = w;
+        self.viewport_h = h;
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.set_viewport_dimensions(ViewportDimensions {
+                width: w,
+                height: h,
+                scale_factor: 1.0,
+            });
+        }
+    }
+
+    pub fn render_frame(&mut self) {
+        if self.tick_count > 0 && self.digest_tick.load(Ordering::Relaxed) == self.tick_count {
+            return;
+        }
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.render();
+            self.digest_tick.store(self.tick_count, Ordering::Relaxed);
+        }
+    }
+
+    pub fn wgpu_texture(&self) -> Option<(wgpu::Texture, u32, u32)> {
+        match &self.backend_kind {
+            BackendKind::Wgpu { shared_target, .. } => shared_target.lock().ok().map(|g| g.clone()),
+            BackendKind::Headless => None,
+        }
+    }
+
+    pub fn player(&self) -> Option<&Arc<Mutex<Player>>> {
+        self.player.as_ref()
+    }
+
+    pub fn tick_count(&self) -> u64 {
+        self.tick_count
+    }
+
+    pub fn send_raw_key(&mut self, key: LogicalKey, pressed: bool) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        if let Ok(mut guard) = player.lock() {
+            let desc = to_ruffle_key(key);
+            let event = if pressed {
+                PlayerEvent::KeyDown { key: desc }
+            } else {
+                PlayerEvent::KeyUp { key: desc }
+            };
+            guard.handle_event(event);
+        }
+    }
+
+    pub fn send_mouse_move(&mut self, x: f64, y: f64) {
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.handle_event(PlayerEvent::MouseMove { x, y });
+        }
+    }
+
+    pub fn send_mouse_button(
+        &mut self,
+        x: f64,
+        y: f64,
+        button: ruffle_core::events::MouseButton,
+        pressed: bool,
+    ) {
+        if let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            let event = if pressed {
+                PlayerEvent::MouseDown { x, y, button, index: Some(1) }
+            } else {
+                PlayerEvent::MouseUp { x, y, button }
+            };
+            guard.handle_event(event);
+        }
+    }
+
+    fn build_player(&mut self, swf_bytes: &[u8], mode: RuntimeMode) -> Result<(), RuntimeError> {
+        let movie = SwfMovieData::from_data(swf_bytes, "file:///game.swf".into(), None, None)
+            .map_err(|e| RuntimeError::SwfLoad(e.to_string()))?;
+
+        let mut builder = PlayerBuilder::new()
+            .with_movie(movie)
+            .with_viewport_dimensions(self.viewport_w, self.viewport_h, 1.0)
+            .with_quality(StageQuality::High)
+            .with_letterbox(Letterbox::On)
+            .with_default_font(true);
+
+        match &self.backend_kind {
+            BackendKind::Headless => {
+                let null_renderer = NullRenderer::new(ViewportDimensions {
+                    width: self.viewport_w,
+                    height: self.viewport_h,
+                    scale_factor: 1.0,
+                });
+                let renderer = DigestingRenderer::new(null_renderer, Arc::clone(&self.last_digest));
+                builder = builder
+                    .with_renderer(renderer)
+                    .with_audio(NullAudioBackend::new());
+            }
+            BackendKind::Wgpu {
+                descriptors,
+                shared_target,
+                audio_factory,
+            } => {
+                let (target, new_shared) = SharedTextureTarget::new(
+                    &descriptors.device,
+                    (self.viewport_w, self.viewport_h),
+                )?;
+                if let Ok(mut guard) = shared_target.lock()
+                    && let Ok(src) = new_shared.lock()
+                {
+                    *guard = src.clone();
+                }
+                let target_with_shared = SharedTextureTarget {
+                    inner: target.inner,
+                    shared: Arc::clone(shared_target),
+                };
+                let wgpu_backend = WgpuRenderBackend::new(Arc::clone(descriptors), target_with_shared)
+                    .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
+                let renderer = DigestingRenderer::new(wgpu_backend, Arc::clone(&self.last_digest));
+                builder = builder
+                    .with_renderer(renderer)
+                    .with_boxed_audio(audio_factory());
+            }
+        }
+
+        match mode {
+            RuntimeMode::Offline => {
+                let storage: Box<dyn StorageBackend> = match &self.offline_storage_dir {
+                    Some(dir) => Box::new(DiskStorageBackend::new(dir.clone())),
+                    None => Box::new(MemoryStorageBackend::default()),
+                };
+                builder = builder.with_storage(storage);
+            }
+            RuntimeMode::Online { rng_seed } => {
+                let dt = deterministic_datetime_from_seed(rng_seed);
+                let locale = DeterministicLocaleBackend::new(dt).with_time_progression();
+                builder = builder
+                    .with_tick_mode(TickMode::ConstantRate)
+                    .with_locale(locale)
+                    .with_storage(Box::new(MemoryStorageBackend::default()));
+            }
+        }
+
+        let player = builder.build();
+        self.player = Some(player);
+        self.tick_count = 0;
+        self.last_digest.store(0, Ordering::Relaxed);
+        self.digest_tick.store(u64::MAX, Ordering::Relaxed);
+        let _ = self.remapper.release_all();
+        Ok(())
+    }
+
+    fn apply_diffs(&mut self, diffs: Vec<KeyEventDiff>) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        if diffs.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = player.lock() {
+            for diff in diffs {
+                let desc = to_ruffle_key(diff.key);
+                let event = if diff.pressed {
+                    PlayerEvent::KeyDown { key: desc }
+                } else {
+                    PlayerEvent::KeyUp { key: desc }
+                };
+                guard.handle_event(event);
+            }
+        }
+    }
+}
+
+impl GameRuntime for RuffleRuntime {
+    fn load_swf(&mut self, swf_bytes: &[u8], mode: RuntimeMode) -> Result<(), RuntimeError> {
+        self.swf_bytes = Some(swf_bytes.to_vec());
+        self.build_player(swf_bytes, mode)
+    }
+
+    fn reset_match(&mut self, rng_seed: u64) -> Result<(), RuntimeError> {
+        let bytes = self.swf_bytes.clone().ok_or(RuntimeError::NotLoaded)?;
+        self.build_player(&bytes, RuntimeMode::Online { rng_seed })
+    }
+
+    fn apply_player_inputs(&mut self, p1: BvnInputMask, p2: BvnInputMask) {
+        let diffs = self.remapper.diff_events(p1, p2);
+        self.apply_diffs(diffs);
+    }
+
+    fn tick_fixed(&mut self) {
+        let Some(player) = &self.player else {
+            return;
+        };
+        if let Ok(mut guard) = player.lock() {
+            guard.tick(FloatDuration::from_millis(FIXED_FRAME_MS));
+            if matches!(self.backend_kind, BackendKind::Headless) {
+                guard.render();
+                self.digest_tick
+                    .store(self.tick_count.saturating_add(1), Ordering::Relaxed);
+            }
+        }
+        self.tick_count = self.tick_count.saturating_add(1);
+    }
+
+    fn state_digest(&self) -> u64 {
+        if self.digest_tick.load(Ordering::Relaxed) != self.tick_count
+            && let Some(player) = &self.player
+            && let Ok(mut guard) = player.lock()
+        {
+            guard.render();
+            self.digest_tick.store(self.tick_count, Ordering::Relaxed);
+        }
+        let updated = self.last_digest.load(Ordering::Relaxed);
+        updated ^ self.tick_count.rotate_left(17)
+    }
+
+    fn release_all_inputs(&mut self) {
+        let diffs = self.remapper.release_all();
+        self.apply_diffs(diffs);
+    }
+}
+
+fn deterministic_datetime_from_seed(rng_seed: u64) -> DateTime<FixedOffset> {
+    let offset = FixedOffset::east_opt(0).expect("UTC offset");
+    let micros = 1_700_000_000_000_000i64 + (rng_seed & 0x7FFF_FFFF) as i64;
+    offset
+        .timestamp_micros(micros)
+        .single()
+        .expect("valid deterministic timestamp")
+}
+
+fn to_ruffle_key(key: LogicalKey) -> KeyDescriptor {
+    match key {
+        LogicalKey::A => char_key(PhysicalKey::KeyA, 'a'),
+        LogicalKey::B => char_key(PhysicalKey::KeyB, 'b'),
+        LogicalKey::C => char_key(PhysicalKey::KeyC, 'c'),
+        LogicalKey::D => char_key(PhysicalKey::KeyD, 'd'),
+        LogicalKey::E => char_key(PhysicalKey::KeyE, 'e'),
+        LogicalKey::F => char_key(PhysicalKey::KeyF, 'f'),
+        LogicalKey::G => char_key(PhysicalKey::KeyG, 'g'),
+        LogicalKey::H => char_key(PhysicalKey::KeyH, 'h'),
+        LogicalKey::I => char_key(PhysicalKey::KeyI, 'i'),
+        LogicalKey::J => char_key(PhysicalKey::KeyJ, 'j'),
+        LogicalKey::K => char_key(PhysicalKey::KeyK, 'k'),
+        LogicalKey::L => char_key(PhysicalKey::KeyL, 'l'),
+        LogicalKey::M => char_key(PhysicalKey::KeyM, 'm'),
+        LogicalKey::N => char_key(PhysicalKey::KeyN, 'n'),
+        LogicalKey::O => char_key(PhysicalKey::KeyO, 'o'),
+        LogicalKey::P => char_key(PhysicalKey::KeyP, 'p'),
+        LogicalKey::Q => char_key(PhysicalKey::KeyQ, 'q'),
+        LogicalKey::R => char_key(PhysicalKey::KeyR, 'r'),
+        LogicalKey::S => char_key(PhysicalKey::KeyS, 's'),
+        LogicalKey::T => char_key(PhysicalKey::KeyT, 't'),
+        LogicalKey::U => char_key(PhysicalKey::KeyU, 'u'),
+        LogicalKey::V => char_key(PhysicalKey::KeyV, 'v'),
+        LogicalKey::W => char_key(PhysicalKey::KeyW, 'w'),
+        LogicalKey::X => char_key(PhysicalKey::KeyX, 'x'),
+        LogicalKey::Y => char_key(PhysicalKey::KeyY, 'y'),
+        LogicalKey::Z => char_key(PhysicalKey::KeyZ, 'z'),
+        LogicalKey::Digit0 => char_key(PhysicalKey::Digit0, '0'),
+        LogicalKey::Digit1 => char_key(PhysicalKey::Digit1, '1'),
+        LogicalKey::Digit2 => char_key(PhysicalKey::Digit2, '2'),
+        LogicalKey::Digit3 => char_key(PhysicalKey::Digit3, '3'),
+        LogicalKey::Digit4 => char_key(PhysicalKey::Digit4, '4'),
+        LogicalKey::Digit5 => char_key(PhysicalKey::Digit5, '5'),
+        LogicalKey::Digit6 => char_key(PhysicalKey::Digit6, '6'),
+        LogicalKey::Digit7 => char_key(PhysicalKey::Digit7, '7'),
+        LogicalKey::Digit8 => char_key(PhysicalKey::Digit8, '8'),
+        LogicalKey::Digit9 => char_key(PhysicalKey::Digit9, '9'),
+        LogicalKey::Numpad0 => numpad_key(PhysicalKey::Numpad0, '0'),
+        LogicalKey::Numpad1 => numpad_key(PhysicalKey::Numpad1, '1'),
+        LogicalKey::Numpad2 => numpad_key(PhysicalKey::Numpad2, '2'),
+        LogicalKey::Numpad3 => numpad_key(PhysicalKey::Numpad3, '3'),
+        LogicalKey::Numpad4 => numpad_key(PhysicalKey::Numpad4, '4'),
+        LogicalKey::Numpad5 => numpad_key(PhysicalKey::Numpad5, '5'),
+        LogicalKey::Numpad6 => numpad_key(PhysicalKey::Numpad6, '6'),
+        LogicalKey::Numpad7 => numpad_key(PhysicalKey::Numpad7, '7'),
+        LogicalKey::Numpad8 => numpad_key(PhysicalKey::Numpad8, '8'),
+        LogicalKey::Numpad9 => numpad_key(PhysicalKey::Numpad9, '9'),
+        LogicalKey::Up => named_key(PhysicalKey::ArrowUp, NamedKey::ArrowUp, KeyLocation::Standard),
+        LogicalKey::Down => {
+            named_key(PhysicalKey::ArrowDown, NamedKey::ArrowDown, KeyLocation::Standard)
+        }
+        LogicalKey::Left => {
+            named_key(PhysicalKey::ArrowLeft, NamedKey::ArrowLeft, KeyLocation::Standard)
+        }
+        LogicalKey::Right => {
+            named_key(PhysicalKey::ArrowRight, NamedKey::ArrowRight, KeyLocation::Standard)
+        }
+        LogicalKey::Enter => named_key(PhysicalKey::Enter, NamedKey::Enter, KeyLocation::Standard),
+        LogicalKey::Space => char_key(PhysicalKey::Space, ' '),
+        LogicalKey::Escape => {
+            named_key(PhysicalKey::Escape, NamedKey::Escape, KeyLocation::Standard)
+        }
+        LogicalKey::Backspace => {
+            named_key(PhysicalKey::Backspace, NamedKey::Backspace, KeyLocation::Standard)
+        }
+        LogicalKey::Tab => named_key(PhysicalKey::Tab, NamedKey::Tab, KeyLocation::Standard),
+        LogicalKey::ShiftLeft => {
+            named_key(PhysicalKey::ShiftLeft, NamedKey::Shift, KeyLocation::Left)
+        }
+        LogicalKey::ShiftRight => {
+            named_key(PhysicalKey::ShiftRight, NamedKey::Shift, KeyLocation::Right)
+        }
+        LogicalKey::ControlLeft => {
+            named_key(PhysicalKey::ControlLeft, NamedKey::Control, KeyLocation::Left)
+        }
+    }
+}
+
+fn char_key(physical_key: PhysicalKey, ch: char) -> KeyDescriptor {
+    KeyDescriptor {
+        physical_key,
+        logical_key: RuffleLogicalKey::Character(ch),
+        key_location: KeyLocation::Standard,
+    }
+}
+
+fn numpad_key(physical_key: PhysicalKey, ch: char) -> KeyDescriptor {
+    KeyDescriptor {
+        physical_key,
+        logical_key: RuffleLogicalKey::Character(ch),
+        key_location: KeyLocation::Numpad,
+    }
+}
+
+fn named_key(
+    physical_key: PhysicalKey,
+    name: NamedKey,
+    key_location: KeyLocation,
+) -> KeyDescriptor {
+    KeyDescriptor {
+        physical_key,
+        logical_key: RuffleLogicalKey::Named(name),
+        key_location,
+    }
+}

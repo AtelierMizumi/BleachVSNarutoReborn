@@ -1,0 +1,6 @@
+/target
+assets/*.swf
+*.swf
+*.part
+.DS_Store
+Thumbs.db
