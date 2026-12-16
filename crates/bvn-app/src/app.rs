@@ -92,6 +92,12 @@ enum PendingJoinEvent {
     Failed(String),
 }
 
+enum PendingSwfDownloadEvent {
+    Progress { downloaded: u64, total: u64 },
+    Finished(PathBuf),
+    Failed(String),
+}
+
 /// Coordinates `GameRuntime`, Host-Stream `PeerSession`, background JPEG
 /// encode/decode threads, audio tee/playback, and `OverlayState`.
 pub struct OnlineController<R: GameRuntime> {
@@ -99,6 +105,7 @@ pub struct OnlineController<R: GameRuntime> {
     runtime: R,
     swf_bytes: Option<Vec<u8>>,
     config: AppConfig,
+    config_path: Option<PathBuf>,
     overlay: OverlayState,
     session: Option<PeerSession>,
     pending_host_rx: Option<Receiver<PendingHostEvent>>,
@@ -106,6 +113,8 @@ pub struct OnlineController<R: GameRuntime> {
     pending_join_rx: Option<Receiver<PendingJoinEvent>>,
     pending_join_abort: Option<AbortHandle>,
     pending_pick_rx: Option<Receiver<Option<PathBuf>>>,
+    pending_swf_dl_rx: Option<Receiver<PendingSwfDownloadEvent>>,
+    pending_swf_dl_abort: Option<AbortHandle>,
 
     // Host streaming state
     jpeg_quality_atomic: Arc<AtomicU8>,
@@ -129,7 +138,7 @@ impl<R: GameRuntime> OnlineController<R> {
         tokio_rt: tokio::runtime::Handle,
         mut runtime: R,
         swf_path: Option<PathBuf>,
-        config: AppConfig,
+        mut config: AppConfig,
     ) -> Self {
         let mut swf_bytes = None;
         let mut startup_err = None;
@@ -143,6 +152,9 @@ impl<R: GameRuntime> OnlineController<R> {
                             bytes = bytes.len(),
                             quality = ?config.render_quality,
                             "loaded local game.swf"
+                        );
+                        config.last_swf_path = Some(
+                            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
                         );
                         swf_bytes = Some(bytes);
                     }
@@ -171,6 +183,7 @@ impl<R: GameRuntime> OnlineController<R> {
             swf_bytes,
             jpeg_quality_atomic: Arc::new(AtomicU8::new(config.jpeg_quality)),
             config,
+            config_path: AppConfig::config_path(),
             overlay,
             session: None,
             pending_host_rx: None,
@@ -178,6 +191,8 @@ impl<R: GameRuntime> OnlineController<R> {
             pending_join_rx: None,
             pending_join_abort: None,
             pending_pick_rx: None,
+            pending_swf_dl_rx: None,
+            pending_swf_dl_abort: None,
             host_encoded_rx: None,
             host_audio_tap: None,
             host_audio_rx: None,
@@ -236,7 +251,20 @@ impl<R: GameRuntime> OnlineController<R> {
         self.latest_remote_frame.take()
     }
 
+    pub fn set_config_path(&mut self, path: Option<PathBuf>) {
+        self.config_path = path;
+    }
+
+    pub fn save_config(&self) {
+        if let Some(path) = &self.config_path
+            && let Err(err) = self.config.save_to(path)
+        {
+            tracing::warn!(path = %path.display(), error = %err, "failed to save config");
+        }
+    }
+
     pub fn load_local_swf(&mut self, path: &Path) -> Result<(), String> {
+        self.cancel_swf_download();
         let bytes = std::fs::read(path).map_err(|e| format!("failed to read SWF: {e}"))?;
         self.runtime
             .load_swf(&bytes, RuntimeMode::Offline)
@@ -248,8 +276,56 @@ impl<R: GameRuntime> OnlineController<R> {
             "loaded local game.swf"
         );
         self.swf_bytes = Some(bytes);
+        self.config.last_swf_path =
+            Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        self.save_config();
         self.overlay.error_message = None;
+        self.overlay.menu_open = false;
         Ok(())
+    }
+
+    pub fn start_auto_download_swf(&mut self) {
+        if self.has_swf() || self.pending_swf_dl_rx.is_some() {
+            return;
+        }
+        let dest = match crate::assets::cache_swf_path() {
+            Ok(p) => p,
+            Err(err) => {
+                self.overlay.error_message = Some(err.to_string());
+                return;
+            }
+        };
+        tracing::info!(dest = %dest.display(), "starting automatic game.swf download");
+        self.overlay.error_message = None;
+        self.overlay.swf_download_progress = Some((0, crate::assets::DEFAULT_SWF_SIZE));
+
+        let (tx, rx) = bounded(16);
+        let handle = self.tokio_rt.spawn(async move {
+            let tx_prog = tx.clone();
+            match crate::assets::download_default_swf(&dest, move |downloaded, total| {
+                let _ = tx_prog.try_send(PendingSwfDownloadEvent::Progress { downloaded, total });
+            })
+            .await
+            {
+                Ok(path) => {
+                    let _ = tx.send(PendingSwfDownloadEvent::Finished(path));
+                }
+                Err(err) => {
+                    let _ = tx.send(PendingSwfDownloadEvent::Failed(err.to_string()));
+                }
+            }
+        });
+        self.pending_swf_dl_rx = Some(rx);
+        self.pending_swf_dl_abort = Some(handle.abort_handle());
+    }
+
+    fn cancel_swf_download(&mut self) {
+        if let Some(abort) = self.pending_swf_dl_abort.take() {
+            abort.abort();
+            tracing::info!("cancelled automatic game.swf download");
+        }
+        self.pending_swf_dl_rx = None;
+        self.overlay.swf_download_progress = None;
     }
 
     pub fn handle_action(&mut self, action: OverlayAction) {
@@ -300,9 +376,11 @@ impl<R: GameRuntime> OnlineController<R> {
                     return;
                 }
 
+                self.cancel_swf_download();
                 self.teardown_session(None);
                 self.overlay.error_message = None;
                 self.overlay.phase = OverlayPhase::Joining;
+                tracing::info!("joining P2P room...");
 
                 let (tx, rx) = bounded(2);
                 self.pending_join_rx = Some(rx);
@@ -324,18 +402,18 @@ impl<R: GameRuntime> OnlineController<R> {
                 self.overlay.jpeg_quality = self.config.jpeg_quality;
                 self.jpeg_quality_atomic
                     .store(self.config.jpeg_quality, Ordering::Relaxed);
-                self.config.save_default();
+                self.save_config();
             }
             OverlayAction::SetRenderQuality(q) => {
                 self.config.render_quality = q;
                 self.overlay.render_quality = q;
                 self.runtime.set_quality(q);
-                self.config.save_default();
+                self.save_config();
                 tracing::info!(quality = ?q, "updated stage render quality");
             }
             OverlayAction::UpdateP1Binding(act, key) => {
                 self.config.p1_bindings.set_key_for(act, key);
-                self.config.save_default();
+                self.save_config();
             }
             OverlayAction::Disconnect => {
                 self.teardown_session(None);
@@ -354,6 +432,12 @@ impl<R: GameRuntime> OnlineController<R> {
                     })
                     .ok();
             }
+            OverlayAction::DownloadSwf => {
+                self.start_auto_download_swf();
+            }
+            OverlayAction::CancelSwfDownload => {
+                self.cancel_swf_download();
+            }
         }
     }
 
@@ -361,6 +445,7 @@ impl<R: GameRuntime> OnlineController<R> {
     /// masks when Host is actively running the local `GameRuntime` in Host-Stream mode.
     pub fn step(&mut self, local_mask: BvnInputMask, now_ms: u64) -> Option<(BvnInputMask, BvnInputMask)> {
         self.poll_pending_file_picker();
+        self.poll_pending_swf_download();
         self.poll_pending_connections();
         self.drain_session_events(now_ms);
 
@@ -433,6 +518,49 @@ impl<R: GameRuntime> OnlineController<R> {
         }
     }
 
+    fn poll_pending_swf_download(&mut self) {
+        let events: Vec<PendingSwfDownloadEvent> = self
+            .pending_swf_dl_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        if events.is_empty() {
+            return;
+        }
+
+        let mut finished_path = None;
+        let mut failed_err = None;
+        for ev in events {
+            match ev {
+                PendingSwfDownloadEvent::Progress { downloaded, total } => {
+                    self.overlay.swf_download_progress = Some((downloaded, total));
+                }
+                PendingSwfDownloadEvent::Finished(path) => {
+                    finished_path = Some(path);
+                }
+                PendingSwfDownloadEvent::Failed(err) => {
+                    failed_err = Some(err);
+                }
+            }
+        }
+
+        if let Some(path) = finished_path {
+            self.pending_swf_dl_rx = None;
+            self.pending_swf_dl_abort = None;
+            self.overlay.swf_download_progress = None;
+            if let Err(err) = self.load_local_swf(&path) {
+                self.overlay.error_message = Some(err);
+                self.overlay.menu_open = true;
+            }
+        } else if let Some(err) = failed_err {
+            tracing::warn!(error = %err, "automatic game.swf download failed");
+            self.pending_swf_dl_rx = None;
+            self.pending_swf_dl_abort = None;
+            self.overlay.swf_download_progress = None;
+            self.overlay.error_message = Some(format!("Auto-download failed: {err}"));
+        }
+    }
+
     fn poll_pending_connections(&mut self) {
         let host_events: Vec<PendingHostEvent> = self
             .pending_host_rx
@@ -459,6 +587,7 @@ impl<R: GameRuntime> OnlineController<R> {
                     clear_host = true;
                 }
                 PendingHostEvent::Failed(err) => {
+                    tracing::warn!(error = %err, "P2P connection attempt failed");
                     self.teardown_session(Some(err));
                     clear_host = true;
                 }
@@ -478,10 +607,12 @@ impl<R: GameRuntime> OnlineController<R> {
         for ev in join_events {
             match ev {
                 PendingJoinEvent::Connected(sess) => {
+                    tracing::info!("P2P QUIC transport connected; waiting for StreamHello");
                     self.session = Some(sess);
                     clear_join = true;
                 }
                 PendingJoinEvent::Failed(err) => {
+                    tracing::warn!(error = %err, "P2P connection attempt failed");
                     self.teardown_session(Some(err));
                     clear_join = true;
                 }
@@ -737,6 +868,20 @@ impl<R: GameRuntime> OnlineController<R> {
         if let Some(err) = error {
             self.overlay.error_message = Some(err);
             self.overlay.menu_open = true;
+        }
+    }
+}
+
+impl<R: GameRuntime> Drop for OnlineController<R> {
+    fn drop(&mut self) {
+        if let Some(abort) = self.pending_swf_dl_abort.take() {
+            abort.abort();
+        }
+        if let Some(abort) = self.pending_host_abort.take() {
+            abort.abort();
+        }
+        if let Some(abort) = self.pending_join_abort.take() {
+            abort.abort();
         }
     }
 }

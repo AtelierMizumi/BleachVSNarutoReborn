@@ -24,6 +24,8 @@ pub enum OverlayAction {
     UpdateP1Binding(KeyAction, LogicalKey),
     Disconnect,
     PickSwf,
+    DownloadSwf,
+    CancelSwfDownload,
 }
 
 #[derive(Debug, Clone)]
@@ -42,6 +44,7 @@ pub struct OverlayState {
     pub error_message: Option<String>,
     pub waiting_rebind: Option<KeyAction>,
     pub show_keybinds: bool,
+    pub swf_download_progress: Option<(u64, u64)>,
 }
 
 impl OverlayState {
@@ -70,6 +73,7 @@ impl OverlayState {
             error_message: None,
             waiting_rebind: None,
             show_keybinds: false,
+            swf_download_progress: None,
         }
     }
 }
@@ -115,12 +119,42 @@ pub fn draw_overlay(
             .max_width(430.0)
             .show(ctx, |ui| {
                 if !has_swf {
-                    ui.colored_label(
-                        Color32::from_rgb(255, 190, 90),
-                        "No local game.swf loaded (Host needs game.swf; Guest can join without it).",
-                    );
-                    if ui.button("Select game.swf...").clicked() {
-                        actions.push(OverlayAction::PickSwf);
+                    if let Some((done, total)) = state.swf_download_progress {
+                        let frac = if total > 0 {
+                            (done as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(format!(
+                            "Downloading game.swf: {:.1} / {:.1} MB ({:.0}%)",
+                            done as f64 / 1_048_576.0,
+                            total as f64 / 1_048_576.0,
+                            frac * 100.0
+                        )));
+                        ui.horizontal(|ui| {
+                            if ui.button("Cancel Download").clicked() {
+                                actions.push(OverlayAction::CancelSwfDownload);
+                            }
+                            if ui.button("Select local game.swf...").clicked() {
+                                actions.push(OverlayAction::PickSwf);
+                            }
+                        });
+                        ui.small(
+                            "Guest can join a Host Room immediately without waiting for download.",
+                        );
+                    } else {
+                        ui.colored_label(
+                            Color32::from_rgb(255, 190, 90),
+                            "No local game.swf loaded (Host needs game.swf; Guest can join without it).",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui.button("Auto-Download game.swf").clicked() {
+                                actions.push(OverlayAction::DownloadSwf);
+                            }
+                            if ui.button("Select game.swf...").clicked() {
+                                actions.push(OverlayAction::PickSwf);
+                            }
+                        });
                     }
                     ui.separator();
                 }

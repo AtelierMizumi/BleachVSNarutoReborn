@@ -33,6 +33,8 @@ pub struct AppConfig {
     pub show_hud: bool,
     #[serde(default)]
     pub render_quality: RenderQuality,
+    #[serde(default)]
+    pub last_swf_path: Option<PathBuf>,
 }
 
 const fn default_input_delay() -> u8 {
@@ -56,6 +58,7 @@ impl Default for AppConfig {
             p2_bindings: KeyBindingSet::default_p2(),
             show_hud: true,
             render_quality: RenderQuality::default(),
+            last_swf_path: None,
         }
     }
 }

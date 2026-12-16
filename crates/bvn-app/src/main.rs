@@ -38,6 +38,9 @@ struct CliArgs {
     /// Enable verbose app/runtime/network debug logs (implies --perf-log)
     #[arg(long)]
     debug: bool,
+    /// Disable automatic background download when no local game.swf is found
+    #[arg(long)]
+    no_auto_download: bool,
 }
 
 struct GpuState {
@@ -57,6 +60,7 @@ struct GpuState {
 struct AppRunner {
     tokio_rt: tokio::runtime::Runtime,
     cli_swf: Option<PathBuf>,
+    no_auto_download: bool,
     perf_log: bool,
     config: AppConfig,
     input: InputState,
@@ -91,6 +95,7 @@ impl AppRunner {
         Ok(Self {
             tokio_rt,
             cli_swf: cli.swf,
+            no_auto_download: cli.no_auto_download,
             perf_log: cli.perf_log || cli.debug,
             config,
             input,
@@ -217,7 +222,10 @@ impl AppRunner {
             },
         )?;
 
-        let swf_path = discover_swf(self.cli_swf.as_deref());
+        let swf_path = discover_swf(
+            self.cli_swf.as_deref(),
+            self.config.last_swf_path.as_deref(),
+        );
         let mut controller = OnlineController::new(
             self.tokio_rt.handle().clone(),
             runtime,
@@ -225,6 +233,13 @@ impl AppRunner {
             self.config.clone(),
         );
         controller.attach_host_audio_tap(audio_tap);
+        if controller.has_swf() {
+            if controller.config().last_swf_path != self.config.last_swf_path {
+                controller.save_config();
+            }
+        } else if !self.no_auto_download {
+            controller.start_auto_download_swf();
+        }
 
         self.controller = Some(controller);
         self.gpu = Some(GpuState {
@@ -327,6 +342,7 @@ impl AppRunner {
             ctrl.runtime().wgpu_texture()
         };
         let has_swf = ctrl.has_swf();
+        let swf_download_progress = ctrl.state().swf_download_progress;
 
         let Some(gpu) = &mut self.gpu else {
             return;
@@ -450,6 +466,23 @@ impl AppRunner {
                             ui.colored_label(
                                 Color32::WHITE,
                                 "Connected to Host — waiting for first video frame...",
+                            );
+                        });
+                    } else if let Some((done, total)) = swf_download_progress {
+                        let pct = if total > 0 {
+                            (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        ui.centered_and_justified(|ui| {
+                            ui.colored_label(
+                                Color32::WHITE,
+                                format!(
+                                    "Downloading game.swf ({:.1} / {:.1} MB, {:.0}%)...",
+                                    done as f64 / 1_048_576.0,
+                                    total as f64 / 1_048_576.0,
+                                    pct
+                                ),
                             );
                         });
                     } else {

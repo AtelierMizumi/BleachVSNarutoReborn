@@ -181,3 +181,37 @@ fn host_stream_controller_sends_video_and_receives_guest_input() {
     host.handle_action(OverlayAction::Disconnect);
     guest.handle_action(OverlayAction::Disconnect);
 }
+
+#[test]
+fn load_local_swf_persists_last_swf_path_and_closes_menu() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let dir = tempdir().unwrap();
+    let swf_path = dir.path().join("game.swf");
+    let cfg_path = dir.path().join("config.toml");
+    std::fs::write(&swf_path, b"FWS-dummy").unwrap();
+
+    let mut ctrl = OnlineController::new(
+        rt.handle().clone(),
+        FakeRuntime::new(),
+        None,
+        AppConfig::default(),
+    );
+    ctrl.set_config_path(Some(cfg_path.clone()));
+
+    assert!(ctrl.state().menu_open);
+    assert!(!ctrl.has_swf());
+
+    ctrl.load_local_swf(&swf_path).unwrap();
+
+    let canonical = std::fs::canonicalize(&swf_path).unwrap();
+    assert!(ctrl.has_swf());
+    assert!(!ctrl.state().menu_open);
+    assert_eq!(ctrl.config().last_swf_path.as_ref(), Some(&canonical));
+    assert_eq!(
+        AppConfig::load_from(&cfg_path).unwrap().last_swf_path,
+        Some(canonical)
+    );
+}
