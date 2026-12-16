@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ASSET_PATH="${ROOT_DIR}/assets/game.swf"
+ASSET_PATH="${1:-${ROOT_DIR}/assets/game.swf}"
 SWF_URL="https://raw.githubusercontent.com/naptestdev/bleach-vs-naruto-3.3/master/game.swf"
 EXPECTED_SIZE=69431196
 EXPECTED_BLOB_SHA1="159c1176515dd31ea24c9f1dbc856c7f8021d09d"

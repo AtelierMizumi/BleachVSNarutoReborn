@@ -19,31 +19,34 @@
 
 ## Quick Start
 
-### 1. Download
-Grab the latest archive for your OS from [**GitHub Releases**](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases):
-- **Linux (`x86_64`):** `bvn-reborn-vX.Y.Z-linux-x86_64.tar.gz`
-- **Windows (`x86_64`):** `bvn-reborn-vX.Y.Z-windows-x86_64.zip`
+### Option A: One-Line Installer (Recommended)
 
-### 2. Provide `game.swf` (Required for Offline & Host; Optional for Guest)
-Game assets are not distributed inside binaries or Git. Place a standalone *Bleach vs Naruto 3.3* `game.swf` in one of these locations (checked in order):
-1. Passed explicitly via `--swf /path/to/game.swf`
-2. `./assets/game.swf` next to the binary/working directory
-3. User cache directory (`~/.cache/bvn-reborn/game.swf` on Linux, `%LOCALAPPDATA%\bvn-reborn\game.swf` on Windows)
-4. Selected at runtime inside the **`F1` → Select `game.swf...`** picker
+- **Linux (`x86_64`) — Host / Offline (installs app + shortcut + verified `game.swf`):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash -s -- --with-swf
+  ```
+- **Linux (`x86_64`) — Guest Only (no `game.swf` downloaded):**
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash
+  ```
+- **Windows 10/11 (`x86_64`, PowerShell) — Host / Offline:**
+  ```powershell
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.ps1))) -WithSwf
+  ```
+- **Windows 10/11 (`x86_64`, PowerShell) — Guest Only:**
+  ```powershell
+  irm https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.ps1 | iex
+  ```
 
-On Linux/macOS with `curl` and `python3`, you can fetch and checksum-verify the standalone SWF automatically:
-```bash
-bash scripts/fetch-swf.sh
-```
+> Full OS dependencies, macOS source instructions, GPU PRIME flags, and uninstallation steps are documented in the [**Installation Guide (`docs/INSTALL.md`)**](docs/INSTALL.md).
 
-### 3. Launch
-```bash
-# Linux
-tar -xzf bvn-reborn-v0.1.0-linux-x86_64.tar.gz
-cd bvn-reborn-v0.1.0-linux-x86_64
-./bvn-reborn
-```
-On Windows, extract the `.zip` and double-click `bvn-reborn.exe`.
+### Option B: Manual Archive Download
+
+1. Grab `bvn-reborn-vX.Y.Z-linux-x86_64.tar.gz` or `bvn-reborn-vX.Y.Z-windows-x86_64.zip` from [**GitHub Releases**](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases).
+2. *(Required for Offline & Host; optional for Guest)* Provide standalone *Bleach vs Naruto 3.3* `game.swf` (discovered in order: `--swf <path>` → `./assets/game.swf` → OS user cache → `F1` file picker):
+   - Linux/macOS: `bash scripts/fetch-swf.sh`
+   - Windows PowerShell: `.\scripts\fetch-swf.ps1`
+3. Run `./bvn-reborn` (Linux) or `bvn-reborn.exe` (Windows).
 
 ---
 
