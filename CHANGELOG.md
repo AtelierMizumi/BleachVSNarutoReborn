@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-17
+
+### Fixed
+- **P2P DNS Timeout & Connection Reliability (`bvn-net`, `bvn-app`):** Added `SystemHybridResolver` (prefers OS `tokio::net::lookup_host` IPv4/IPv6 with eager `iroh::dns::DnsResolver` fallback) to eliminate `pkarr` DNS timeout loops under Cloudflare WARP / `systemd-resolved`, added graceful `Endpoint::close()` cleanup via `EndpointGuard`, stripped whitespace/newlines from pasted Room Codes (`sanitize_ticket`), and enforced explicit bind/connect/handshake timeouts (`15s` / `20s` / `10s`).
+
+### Added
+- **Automatic `game.swf` Loading, Persistence & First-Run Download (`bvn-app`):**
+  - Persists the loaded `game.swf` canonical path (`last_swf_path` in `config.toml`) so subsequent launches open straight into the game from any working directory or desktop launcher without re-picking the SWF.
+  - Automatically streams `game.swf` into user cache in the background on first run when no local SWF is found (with `--no-auto-download` opt-out), verifying SWF magic header, byte size (`69,431,196`), and BLAKE3 digest before atomic rename.
+  - Displays a live download progress bar with Cancel/Select controls in the `F1` overlay and automatically cancels background downloads when a Guest joins a Host room.
+
 ## [0.1.0] - 2026-12-16
 
 ### Added
