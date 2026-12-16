@@ -1,6 +1,10 @@
 pub mod transfer;
 
+use std::fmt;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +13,7 @@ use bvn_protocol::{
     WireError,
 };
 use iroh::Endpoint;
+use iroh::dns::{BoxIter, DnsError, DnsResolver, FallbackMode, Resolver, TxtRecordData};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use thiserror::Error;
@@ -17,6 +22,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::AbortHandle;
 
 pub const BVN_ALPN: &[u8] = b"bvn-reborn/1";
+
+const ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const STREAM_KIND_CONTROL: u8 = 0x01;
 const STREAM_KIND_SWF: u8 = 0x02;
@@ -170,10 +179,164 @@ impl Drop for PeerSession {
     }
 }
 
+/// Hybrid DNS resolver preferring OS `getaddrinfo` for hostnames (which avoids
+/// raw UDP DNS timeouts under local stub resolvers/VPNs like Cloudflare WARP)
+/// while delegating `_iroh` TXT lookups and fallback resolution to `iroh::dns`.
+#[derive(Debug, Clone)]
+struct SystemHybridResolver {
+    inner: DnsResolver,
+}
+
+impl SystemHybridResolver {
+    fn new() -> Self {
+        let inner = DnsResolver::builder()
+            .with_system_defaults()
+            .with_fallback_mode(FallbackMode::Eager)
+            .build();
+        Self { inner }
+    }
+}
+
+impl Resolver for SystemHybridResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv4Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.inner.clone();
+        Box::pin(async move {
+            if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0u16)).await {
+                let v4s: Vec<Ipv4Addr> = addrs
+                    .filter_map(|sa| match sa.ip() {
+                        IpAddr::V4(ip) => Some(ip),
+                        IpAddr::V6(_) => None,
+                    })
+                    .collect();
+                if !v4s.is_empty() {
+                    let iter: BoxIter<Ipv4Addr> = Box::new(v4s.into_iter());
+                    return Ok(iter);
+                }
+            }
+            let v4s: Vec<Ipv4Addr> = fallback
+                .lookup_ipv4(host, Duration::from_secs(3))
+                .await?
+                .filter_map(|ip| match ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                })
+                .collect();
+            let iter: BoxIter<Ipv4Addr> = Box::new(v4s.into_iter());
+            Ok(iter)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<Ipv6Addr>, DnsError>> + Send + 'static>> {
+        let fallback = self.inner.clone();
+        Box::pin(async move {
+            if let Ok(addrs) = tokio::net::lookup_host((host.as_str(), 0u16)).await {
+                let v6s: Vec<Ipv6Addr> = addrs
+                    .filter_map(|sa| match sa.ip() {
+                        IpAddr::V6(ip) => Some(ip),
+                        IpAddr::V4(_) => None,
+                    })
+                    .collect();
+                if !v6s.is_empty() {
+                    let iter: BoxIter<Ipv6Addr> = Box::new(v6s.into_iter());
+                    return Ok(iter);
+                }
+            }
+            let v6s: Vec<Ipv6Addr> = fallback
+                .lookup_ipv6(host, Duration::from_secs(3))
+                .await?
+                .filter_map(|ip| match ip {
+                    IpAddr::V6(v6) => Some(v6),
+                    IpAddr::V4(_) => None,
+                })
+                .collect();
+            let iter: BoxIter<Ipv6Addr> = Box::new(v6s.into_iter());
+            Ok(iter)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = Result<BoxIter<TxtRecordData>, DnsError>> + Send + 'static>> {
+        let fallback = self.inner.clone();
+        Box::pin(async move {
+            let records: Vec<TxtRecordData> = fallback
+                .lookup_txt(host, Duration::from_secs(4))
+                .await?
+                .collect();
+            let iter: BoxIter<TxtRecordData> = Box::new(records.into_iter());
+            Ok(iter)
+        })
+    }
+
+    fn clear_cache(&self) {
+        self.inner.clear_cache();
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(Self::new())
+    }
+}
+
+/// Builds `iroh`'s DNS resolver backed by OS lookup + eager public fallback.
+pub fn build_dns_resolver() -> DnsResolver {
+    DnsResolver::custom(SystemHybridResolver::new())
+}
+
+struct EndpointGuard {
+    endpoint: Option<Arc<Endpoint>>,
+    rt_handle: tokio::runtime::Handle,
+}
+
+impl fmt::Debug for EndpointGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointGuard")
+            .field("active", &self.endpoint.is_some())
+            .finish()
+    }
+}
+
+impl EndpointGuard {
+    fn new(endpoint: Arc<Endpoint>, rt_handle: tokio::runtime::Handle) -> Self {
+        Self {
+            endpoint: Some(endpoint),
+            rt_handle,
+        }
+    }
+
+    fn get(&self) -> Option<&Arc<Endpoint>> {
+        self.endpoint.as_ref()
+    }
+
+    fn take(&mut self) -> Option<Arc<Endpoint>> {
+        self.endpoint.take()
+    }
+}
+
+impl Drop for EndpointGuard {
+    fn drop(&mut self) {
+        if let Some(endpoint) = self.endpoint.take() {
+            self.rt_handle.spawn(async move {
+                endpoint.close().await;
+            });
+        }
+    }
+}
+
+fn sanitize_ticket(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
 /// Host listener bound to an `iroh` endpoint with automatic hole punching and
 /// public relay fallback.
 pub struct P2pHost {
-    endpoint: Arc<Endpoint>,
+    endpoint: EndpointGuard,
     ticket: String,
     rt_handle: tokio::runtime::Handle,
 }
@@ -182,14 +345,37 @@ impl P2pHost {
     pub async fn bind() -> Result<Self, NetError> {
         let rt_handle = tokio::runtime::Handle::current();
         let endpoint = Endpoint::builder(presets::N0)
+            .dns_resolver(build_dns_resolver())
             .alpns(vec![BVN_ALPN.to_vec()])
             .bind()
             .await
             .map_err(|e| NetError::Bind(e.to_string()))?;
-        endpoint.online().await;
-        let ticket = EndpointTicket::new(endpoint.addr()).encode_string();
+        let guard = EndpointGuard::new(Arc::new(endpoint), rt_handle.clone());
+        let ep_ref = guard.get().expect("guard just initialized");
+
+        if tokio::time::timeout(ONLINE_TIMEOUT, ep_ref.online())
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_secs = ONLINE_TIMEOUT.as_secs(),
+                "P2P host relay wait timed out; continuing with available direct addresses"
+            );
+        }
+
+        let addr = ep_ref.addr();
+        let relays: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
+        let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
+        tracing::info!(
+            endpoint_id = %addr.id,
+            ?relays,
+            ?direct_addrs,
+            "P2P host endpoint ready"
+        );
+
+        let ticket = EndpointTicket::new(addr).encode_string();
         Ok(Self {
-            endpoint: Arc::new(endpoint),
+            endpoint: guard,
             ticket,
             rt_handle,
         })
@@ -199,15 +385,18 @@ impl P2pHost {
         self.ticket.clone()
     }
 
-    pub async fn accept(self) -> Result<PeerSession, NetError> {
+    pub async fn accept(mut self) -> Result<PeerSession, NetError> {
         let incoming = self
             .endpoint
+            .get()
+            .ok_or_else(|| NetError::Accept("endpoint already closed".into()))?
             .accept()
             .await
             .ok_or_else(|| NetError::Accept("endpoint closed before accept".into()))?;
         let conn = incoming
             .await
             .map_err(|e| NetError::Accept(e.to_string()))?;
+        tracing::info!(remote_id = %conn.remote_id(), "incoming P2P peer accepted");
 
         let (mut ctrl_send, ctrl_recv) = conn
             .open_bi()
@@ -218,11 +407,15 @@ impl P2pHost {
             .await
             .map_err(|e| NetError::Accept(e.to_string()))?;
 
+        let endpoint = self
+            .endpoint
+            .take()
+            .ok_or_else(|| NetError::Accept("endpoint missing during session handoff".into()))?;
         Ok(spawn_session(
-            self.rt_handle,
-            self.endpoint,
+            self.rt_handle.clone(),
+            endpoint,
             conn,
-            self.ticket,
+            self.ticket.clone(),
             ctrl_send,
             ctrl_recv,
         ))
@@ -231,11 +424,11 @@ impl P2pHost {
 
 /// Validates a Host's `EndpointTicket` string synchronously without binding a socket.
 pub fn validate_ticket(ticket_str: &str) -> Result<(), NetError> {
-    let trimmed = ticket_str.trim();
-    if trimmed.is_empty() {
+    let cleaned = sanitize_ticket(ticket_str);
+    if cleaned.is_empty() {
         return Err(NetError::InvalidTicket("empty room ticket".into()));
     }
-    EndpointTicket::decode_string(trimmed)
+    EndpointTicket::decode_string(&cleaned)
         .map(|_| ())
         .map_err(|e| NetError::InvalidTicket(e.to_string()))
 }
@@ -245,34 +438,65 @@ pub struct P2pClient;
 
 impl P2pClient {
     pub async fn connect(ticket_str: &str) -> Result<PeerSession, NetError> {
-        let trimmed = ticket_str.trim();
-        if trimmed.is_empty() {
+        let cleaned = sanitize_ticket(ticket_str);
+        if cleaned.is_empty() {
             return Err(NetError::InvalidTicket("empty room ticket".into()));
         }
-        let ticket = EndpointTicket::decode_string(trimmed)
+        let ticket = EndpointTicket::decode_string(&cleaned)
             .map_err(|e| NetError::InvalidTicket(e.to_string()))?;
         let peer_addr = ticket.endpoint_addr().clone();
-        let rt_handle = tokio::runtime::Handle::current();
+        let peer_relays: Vec<String> = peer_addr.relay_urls().map(|u| u.to_string()).collect();
+        let peer_ips: Vec<String> = peer_addr.ip_addrs().map(|a| a.to_string()).collect();
+        tracing::info!(
+            peer_id = %peer_addr.id,
+            relays = ?peer_relays,
+            direct_addrs = ?peer_ips,
+            "connecting to P2P host"
+        );
 
+        let rt_handle = tokio::runtime::Handle::current();
         let endpoint = Endpoint::builder(presets::N0)
+            .dns_resolver(build_dns_resolver())
             .bind()
             .await
             .map_err(|e| NetError::Bind(e.to_string()))?;
-        endpoint.online().await;
+        let mut guard = EndpointGuard::new(Arc::new(endpoint), rt_handle.clone());
+        let ep_ref = guard.get().expect("guard just initialized");
 
-        let conn = endpoint
-            .connect(peer_addr, BVN_ALPN)
+        if tokio::time::timeout(ONLINE_TIMEOUT, ep_ref.online())
             .await
+            .is_err()
+        {
+            tracing::warn!(
+                timeout_secs = ONLINE_TIMEOUT.as_secs(),
+                "P2P guest relay wait timed out; attempting direct connection"
+            );
+        }
+
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, ep_ref.connect(peer_addr, BVN_ALPN))
+            .await
+            .map_err(|_| {
+                NetError::Connect(format!(
+                    "connection timed out after {}s (check Host is still open and firewall allows UDP)",
+                    CONNECT_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| NetError::Connect(e.to_string()))?;
 
-        let (ctrl_send, mut ctrl_recv) = conn
-            .accept_bi()
+        let (ctrl_send, mut ctrl_recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
             .await
+            .map_err(|_| {
+                NetError::Connect(format!(
+                    "control handshake timed out after {}s",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                ))
+            })?
             .map_err(|e| NetError::Connect(e.to_string()))?;
+
         let mut kind = [0u8; 1];
-        ctrl_recv
-            .read_exact(&mut kind)
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, ctrl_recv.read_exact(&mut kind))
             .await
+            .map_err(|_| NetError::Connect("control header read timed out".into()))?
             .map_err(|e| NetError::Connect(e.to_string()))?;
         if kind[0] != STREAM_KIND_CONTROL {
             return Err(NetError::Connect(format!(
@@ -281,10 +505,14 @@ impl P2pClient {
             )));
         }
 
-        let local_ticket = EndpointTicket::new(endpoint.addr()).encode_string();
+        let local_ticket = EndpointTicket::new(ep_ref.addr()).encode_string();
+        let endpoint = guard
+            .take()
+            .ok_or_else(|| NetError::Connect("endpoint missing during session handoff".into()))?;
+        tracing::info!(remote_id = %conn.remote_id(), "P2P client session established");
         Ok(spawn_session(
             rt_handle,
-            Arc::new(endpoint),
+            endpoint,
             conn,
             local_ticket,
             ctrl_send,

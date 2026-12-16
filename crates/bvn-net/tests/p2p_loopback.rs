@@ -1,6 +1,9 @@
 use std::time::{Duration, Instant};
 
-use bvn_net::{NetCommand, NetError, NetEvent, P2pClient, P2pHost, PeerSession, transfer};
+use bvn_net::{
+    NetCommand, NetError, NetEvent, P2pClient, P2pHost, PeerSession, build_dns_resolver, transfer,
+    validate_ticket,
+};
 use bvn_protocol::{
     AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, InputDatagram,
     VideoFramePacket,
@@ -316,4 +319,49 @@ async fn host_stream_video_audio_and_guest_input_over_iroh() {
 
     server.shutdown();
     client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn validate_and_connect_accepts_whitespace_wrapped_ticket() {
+    let host = P2pHost::bind().await.expect("bind host");
+    let raw = host.ticket();
+    // Simulate line-wrapping and extra whitespace introduced by chat/clipboard copy.
+    let wrapped = raw
+        .as_bytes()
+        .chunks(24)
+        .map(|chunk| std::str::from_utf8(chunk).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n  ");
+
+    validate_ticket(&wrapped).expect("wrapped ticket should validate cleanly");
+
+    let accept_task = tokio::spawn(async move { host.accept().await });
+    let mut client = P2pClient::connect(&wrapped)
+        .await
+        .expect("wrapped ticket should connect");
+    let mut server = accept_task.await.unwrap().expect("host accept");
+
+    server.shutdown();
+    client.shutdown();
+}
+
+#[tokio::test]
+async fn hybrid_dns_resolver_resolves_localhost() {
+    let resolver = build_dns_resolver();
+    let addrs: Vec<_> = resolver
+        .lookup_ipv4("localhost", Duration::from_secs(3))
+        .await
+        .expect("localhost ipv4 lookup")
+        .collect();
+    assert!(
+        addrs.iter().any(|ip| ip.is_loopback()),
+        "expected loopback IP from hybrid DNS resolver, got {addrs:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_unbound_host_closes_endpoint_cleanly() {
+    let host = P2pHost::bind().await.expect("bind host");
+    drop(host);
+    tokio::time::sleep(Duration::from_millis(50)).await;
 }
