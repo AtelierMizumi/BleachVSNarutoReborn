@@ -15,7 +15,30 @@ This guide covers automated one-line installers, manual archive installs, OS run
 
 ## Linux (`x86_64`)
 
-### 1. One-Line Installer (Recommended)
+### 1. Arch Linux (Native `PKGBUILD` / `makepkg` — Recommended for Arch)
+
+On Arch Linux (and derivatives like EndeavourOS / CachyOS / Garuda), the repo ships idiomatic `PKGBUILD` packages under [`packaging/arch/`](../packaging/arch/) managed cleanly by `pacman`:
+
+- **`bvn-reborn` (Recommended — Native Source Package):** Compiles against your Arch system's current `openssl` (`libssl.so.4`), `glibc`, and `alsa-lib`, avoiding OpenSSL `libssl.so.3` vs `.so.4` mismatches from Ubuntu-built binaries:
+  ```bash
+  git clone --depth 1 https://github.com/AtelierMizumi/BleachVSNarutoReborn.git
+  cd BleachVSNarutoReborn/packaging/arch/bvn-reborn
+  makepkg -si
+  ```
+- **`bvn-reborn-bin` (Prebuilt Binary Package):** Faster install without compiling Rust (`makepkg -si` inside `packaging/arch/bvn-reborn-bin`). Note: if `ldd` reports missing `libssl.so.3`, install `openssl-3` or use `bvn-reborn` above.
+
+Post-install on Arch:
+- **Online Guest (no `game.swf` required):** Run `bvn-reborn` (or launch from KDE/GNOME application menu).
+- **Host / Offline:** Fetch & verify `game.swf` once into your user cache:
+  ```bash
+  bash /usr/share/bvn-reborn/fetch-swf.sh ~/.cache/bvn-reborn/game.swf
+  ```
+- **Clean uninstall:**
+  ```bash
+  sudo pacman -Rns bvn-reborn   # or bvn-reborn-bin
+  ```
+
+### 2. One-Line Installer (Ubuntu / Debian / Fedora / Generic Linux)
 
 **For Host / Offline (installs binary, `.desktop` shortcut, and verified `game.swf`):**
 ```bash
@@ -45,7 +68,7 @@ echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
 ```
 
-### 2. Linux Runtime Libraries
+### 3. Linux Runtime Libraries
 
 Prebuilt binaries dynamically link standard Vulkan/Wayland/X11/ALSA libraries. Most desktop distributions already include them; if missing on a minimal install:
 
@@ -63,7 +86,7 @@ Prebuilt binaries dynamically link standard Vulkan/Wayland/X11/ALSA libraries. M
   sudo dnf install -y vulkan-loader alsa-lib libxkbcommon libwayland-client libX11
   ```
 
-### 3. Manual Linux Install
+### 4. Manual Linux Install
 
 1. Download `bvn-reborn-vX.Y.Z-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases).
 2. Extract and run:
@@ -74,7 +97,7 @@ Prebuilt binaries dynamically link standard Vulkan/Wayland/X11/ALSA libraries. M
    ./bvn-reborn
    ```
 
-### 4. Uninstall on Linux
+### 5. Uninstall on Generic Linux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash -s -- --uninstall

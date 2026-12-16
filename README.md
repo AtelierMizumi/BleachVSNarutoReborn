@@ -21,6 +21,13 @@
 
 ### Option A: One-Line Installer (Recommended)
 
+- **Arch Linux (`makepkg -si` — Native `pacman` Package):**
+  ```bash
+  git clone --depth 1 https://github.com/AtelierMizumi/BleachVSNarutoReborn.git
+  cd BleachVSNarutoReborn/packaging/arch/bvn-reborn && makepkg -si
+  # Optional (Host / Offline only):
+  bash /usr/share/bvn-reborn/fetch-swf.sh ~/.cache/bvn-reborn/game.swf
+  ```
 - **Linux (`x86_64`) — Host / Offline (installs app + shortcut + verified `game.swf`):**
   ```bash
   curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash -s -- --with-swf

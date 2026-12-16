@@ -5,5 +5,8 @@ assets/*.swf
 *.part
 *.tar.gz
 *.zip
+packaging/arch/*/src/
+packaging/arch/*/pkg/
+*.pkg.tar.*
 .DS_Store
 Thumbs.db

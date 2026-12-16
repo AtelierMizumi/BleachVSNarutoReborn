@@ -1,0 +1,57 @@
+# Maintainer: AtelierMizumi <https://github.com/AtelierMizumi>
+# Note: Run `updpkgsums` if the release archive on GitHub Releases is republished.
+
+pkgname=bvn-reborn-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Native Rust port of Bleach vs Naruto 3.3 with built-in iroh P2P hole-punching multiplayer (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/AtelierMizumi/BleachVSNarutoReborn"
+license=('MIT')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'alsa-lib'
+  'zlib'
+  'brotli'
+  'zstd'
+  'vulkan-icd-loader'
+  'libxkbcommon'
+)
+optdepends=(
+  'openssl: TLS support when built against Arch OpenSSL 4.x'
+  'openssl-3: TLS compatibility if running an Ubuntu-built CI binary on Arch OpenSSL 4.x'
+  'vulkan-driver: GPU Vulkan driver (vulkan-intel, vulkan-radeon, nvidia-utils)'
+  'wayland: Wayland display support'
+  'libx11: X11 display support'
+  'xdg-desktop-portal: native file picker dialog'
+  'curl: required by fetch-swf.sh'
+  'python: required by fetch-swf.sh'
+)
+provides=('bvn-reborn')
+conflicts=('bvn-reborn')
+options=('!strip' '!debug')
+install=bvn-reborn-bin.install
+source=("bvn-reborn-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/bvn-reborn-v${pkgver}-linux-x86_64.tar.gz")
+sha256sums=('e89c530ad1e7dd7049e9612500edeccc23b49578b35eb7420b988d92f24f9b23')
+
+package() {
+  cd "bvn-reborn-v${pkgver}-linux-x86_64"
+  install -Dm755 bvn-reborn "${pkgdir}/usr/bin/bvn-reborn"
+  install -Dm755 scripts/fetch-swf.sh "${pkgdir}/usr/share/bvn-reborn/fetch-swf.sh"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+
+  install -dm755 "${pkgdir}/usr/share/applications"
+  cat > "${pkgdir}/usr/share/applications/bvn-reborn.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Bleach vs Naruto 3.3 Reborn
+Comment=Native Rust port of Bleach vs Naruto 3.3 with P2P multiplayer
+Exec=/usr/bin/bvn-reborn
+Categories=Game;ActionGame;
+Terminal=false
+StartupWMClass=bvn-reborn
+EOF
+  chmod 644 "${pkgdir}/usr/share/applications/bvn-reborn.desktop"
+}
