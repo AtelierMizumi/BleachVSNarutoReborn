@@ -1,6 +1,9 @@
 /target
+/dist
 assets/*.swf
 *.swf
 *.part
+*.tar.gz
+*.zip
 .DS_Store
 Thumbs.db
