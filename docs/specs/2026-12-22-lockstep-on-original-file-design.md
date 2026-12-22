@@ -1,7 +1,7 @@
 # Chơi mạng trên file game gốc: thiết kế và kế hoạch
 
 - **Ngày:** 2026-12-22
-- **Trạng thái:** Bản nháp, chờ duyệt
+- **Trạng thái:** Đã duyệt 2026-12-22. Kết quả từng cổng ở mục 11
 - **Thay thế:** phần "Host-Stream Fallback" trong [spec 2026-12-16](2026-12-16-bvn33-rust-p2p-design.md)
 
 ## 1. Mục tiêu
@@ -110,3 +110,24 @@ trạng thái kết nối, đấu lại, mất kết nối. *Đạt khi:* vào t
 
 Reborn đang có khoảng 2.500 dòng chưa commit và Revamp 76 mục chưa commit. Cần sao lưu cả hai trước G0.
 Bản vá và chương trình thử nghiệm: thư mục artifact `BleachVSNarutoReborn/2026-12/spike`.
+
+## 11. Kết quả các cổng (2026-12-23)
+
+| Cổng | Kết quả | Bằng chứng |
+|---|---|---|
+| G0 | Đạt | 39.000 tick; một bên vẽ đủ 800×600, một bên giật lag, bỏ khung vẽ, 1600×1200: hash giống nhau. Đối chứng lệch ở tick 3.060. Tiếng được trộn thật nhưng tắt loa |
+| G1 | **Chưa làm** | Cần máy Windows thật. CI đã được sửa để tạo sẵn `sync_probe.exe`, chưa chạy lần nào |
+| G2 | Đạt trên một máy | 30 phút, 96.413 frame, trễ một chiều 40–50 ms, mất gói 2%, delay 5: không desync. Chưa thử giữa hai nhà |
+| G3 | Chờ duyệt ảnh | 25 trận qua 48 ô nhân vật, 34 ô trợ thủ, 15 map: không crash, 2 lỗi script (dưới bảng) |
+| G4 | Đạt bằng test tự động | Tạo phòng, vào phòng, đấu lại, rời phòng không cần chuột. Chưa thử với tay cầm thật |
+| G5 | **Chưa làm** | Cần máy Mac và điện thoại Android. Android cần thêm nút cảm ứng. Trình duyệt không mở được UDP trực tiếp nên phải đi qua relay |
+
+Hai lỗi script ở G3, trận vẫn chạy tiếp:
+
+- `ichigo_fla` frame 889 gọi `_root`, biến không tồn tại trong ActionScript 3. Lỗi của file game.
+- `sasuke_xz_fla` frame 627, `FighterMC.renderChildren`: `getChildAt` vượt chỉ số. Chưa rõ do game hay do Ruffle.
+
+Các nguồn lệch tìm thêm được ngoài mục 4: `Dictionary` duyệt theo địa chỉ bộ nhớ; thời điểm dọn rác;
+`scrollRect` và tự co ô chữ chỉ được áp dụng khi vẽ khung; giới hạn thời gian khi nạp file.
+
+Giới hạn đã biết: mỗi 10 giây có một lần dọn rác khoảng 35–40 ms, có thể thấy khựng nhẹ.
