@@ -622,16 +622,10 @@ fn spawn_session(
         rt_handle
             .spawn(async move {
                 while let Ok(bytes) = conn_dgram.read_datagram().await {
-                    let Some((&tag, rest)) = bytes.split_first() else {
-                        continue;
-                    };
-                    match tag {
-                        DATAGRAM_KIND_LOCKSTEP => {
-                            if let Ok(pkt) = InputDatagram::decode(rest) {
-                                let _ = unrel_tx_dgram.try_send(NetEvent::Input(pkt));
-                            }
-                        }
-                        _ => {}
+                    if let Some((&DATAGRAM_KIND_LOCKSTEP, rest)) = bytes.split_first()
+                        && let Ok(pkt) = InputDatagram::decode(rest)
+                    {
+                        let _ = unrel_tx_dgram.try_send(NetEvent::Input(pkt));
                     }
                 }
             })

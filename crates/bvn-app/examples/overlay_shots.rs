@@ -138,7 +138,7 @@ fn main() {
         let pixels = buffer.slice(..).get_mapped_range().unwrap();
         let mut file = std::fs::File::create(dir.join(format!("{name}.ppm"))).unwrap();
         write!(file, "P6\n{W} {H}\n255\n").unwrap();
-        let rgb: Vec<u8> = pixels.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let rgb: Vec<u8> = pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
         file.write_all(&rgb).unwrap();
     }
 }
