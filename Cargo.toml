@@ -47,3 +47,10 @@ ruffle_render_wgpu = { path = "third_party/ruffle/render/wgpu" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Release speed without the slow link step, for tests that run the real game.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
