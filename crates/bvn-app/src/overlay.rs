@@ -1,1063 +1,567 @@
+//! Room, status and settings UI drawn over the game. The game's own menus stay untouched.
+
 use bvn_net::{NetworkTelemetry, PathKind};
-use bvn_runtime::stream_codec::chroma_label_for_quality;
-use bvn_runtime::{KeyAction, KeyBindingSet, LogicalKey, RenderQuality};
-use egui::{Align2, Color32, CornerRadius, RichText, Stroke};
+use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
+use bvn_runtime::{KeyAction, LogicalKey, RenderQuality};
+use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 
-use crate::config::{HudMode, MAX_JPEG_QUALITY, MIN_JPEG_QUALITY, StreamPreset, StreamResolution};
+use crate::config::{AppConfig, Language, StageResolution};
 
-// Semantic palette with high contrast against dark translucent surfaces (#121722).
-const BG_PANEL: Color32 = Color32::from_rgb(16, 21, 31);
-const BG_CARD: Color32 = Color32::from_rgb(24, 31, 45);
-const BG_HUD: Color32 = Color32::from_rgb(14, 18, 27);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(62, 76, 102);
-const BORDER_ACCENT: Color32 = Color32::from_rgb(76, 141, 246);
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 241, 248);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(184, 196, 216);
-const ACCENT_PRIMARY: Color32 = Color32::from_rgb(45, 118, 224);
-const ACCENT_DANGER: Color32 = Color32::from_rgb(176, 56, 62);
-const ACCENT_SUCCESS: Color32 = Color32::from_rgb(88, 214, 141);
-const ACCENT_WARN: Color32 = Color32::from_rgb(255, 196, 84);
-const ACCENT_ERROR: Color32 = Color32::from_rgb(255, 112, 112);
+const PANEL: Color32 = Color32::from_rgb(20, 18, 17);
+const FIELD: Color32 = Color32::from_rgb(38, 34, 31);
+const LINE: Color32 = Color32::from_rgb(70, 62, 56);
+const TEXT: Color32 = Color32::from_rgb(243, 238, 231);
+const MUTED: Color32 = Color32::from_rgb(178, 168, 156);
+const ACCENT: Color32 = Color32::from_rgb(244, 140, 40);
+const ON_ACCENT: Color32 = Color32::from_rgb(28, 16, 4);
+const GOOD: Color32 = Color32::from_rgb(122, 200, 120);
+const BAD: Color32 = Color32::from_rgb(255, 128, 110);
+
+const PANEL_SIZE: Vec2 = Vec2::new(480.0, 400.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayTab {
     #[default]
     Play,
+    Controls,
     Settings,
-    Guide,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamHealth {
-    Excellent,
-    Good,
-    Fair,
-    Poor,
-}
-
-impl StreamHealth {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Excellent => "Excellent",
-            Self::Good => "Good",
-            Self::Fair => "Fair",
-            Self::Poor => "Poor",
-        }
-    }
-
-    pub const fn color(self) -> Color32 {
-        match self {
-            Self::Excellent => Color32::from_rgb(95, 225, 145),
-            Self::Good => Color32::from_rgb(135, 200, 255),
-            Self::Fair => Color32::from_rgb(255, 196, 84),
-            Self::Poor => Color32::from_rgb(255, 112, 112),
-        }
-    }
-
-    /// Evaluates overall P2P stream health from transport RTT/jitter/loss and frame stall telemetry.
-    pub fn evaluate(telemetry: &NetworkTelemetry, stream: &StreamStats, is_guest: bool) -> Self {
-        if telemetry.rtt_ms > 160
-            || telemetry.loss_permille >= 50
-            || telemetry.jitter_ms > 40
-            || (is_guest && stream.frames_total > 0 && stream.stall_ms >= 1500)
-        {
-            Self::Poor
-        } else if telemetry.rtt_ms > 90
-            || telemetry.loss_permille >= 20
-            || telemetry.jitter_ms > 20
-            || (telemetry.path_kind == PathKind::Relayed && telemetry.rtt_ms > 70)
-        {
-            Self::Fair
-        } else if telemetry.rtt_ms > 45
-            || telemetry.loss_permille >= 5
-            || telemetry.jitter_ms > 10
-            || telemetry.path_kind == PathKind::Relayed
-        {
-            Self::Good
-        } else {
-            Self::Excellent
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StreamStats {
-    pub stream_fps: f32,
-    pub bitrate_kbps: u32,
-    pub codec_ms: f32,
-    pub frame_jitter_ms: f32,
-    pub est_latency_ms: u32,
-    pub dropped_frames: u64,
-    pub width: u16,
-    pub height: u16,
-    pub stall_ms: u32,
-    pub frames_total: u64,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OverlayPhase {
+    #[default]
     Offline,
-    HostingBinding,
-    HostingWaiting { ticket: String },
+    CreatingRoom,
+    WaitingForGuest {
+        ticket: String,
+    },
     Joining,
-    HostingStreaming,
-    GuestViewing,
+    Connecting,
+    Starting {
+        percent: u8,
+    },
+    Playing,
+}
+
+/// Something the player should know, phrased by [`Notice::text`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    NeedGameFile,
+    BadGameFile(String),
+    BadRoomCode,
+    ConnectionFailed(String),
+    GameFileMismatch,
+    VersionMismatch,
+    PeerLeft,
+    Desync,
+}
+
+impl Notice {
+    pub fn text(&self, language: Language) -> String {
+        let (vi, en) = match self {
+            Self::NeedGameFile => (
+                "Hãy chọn file game.swf trên máy bạn trước.",
+                "Choose the game.swf on your computer first.",
+            ),
+            Self::BadGameFile(err) => {
+                return match language {
+                    Language::Vietnamese => format!("Không mở được file game: {err}"),
+                    Language::English => format!("Could not open the game file: {err}"),
+                };
+            }
+            Self::BadRoomCode => (
+                "Mã phòng không đúng. Hãy sao chép lại toàn bộ mã.",
+                "That room code is not valid. Copy the whole code again.",
+            ),
+            Self::ConnectionFailed(err) => {
+                return match language {
+                    Language::Vietnamese => format!("Không kết nối được: {err}"),
+                    Language::English => format!("Could not connect: {err}"),
+                };
+            }
+            Self::GameFileMismatch => (
+                "Hai máy đang dùng file game.swf khác nhau. Cả hai cần đúng cùng một bản.",
+                "The two computers have different game.swf files. Both need the same version.",
+            ),
+            Self::VersionMismatch => (
+                "Hai máy đang dùng phiên bản ứng dụng khác nhau. Hãy cập nhật cả hai.",
+                "The two computers run different versions of this app. Update both.",
+            ),
+            Self::PeerLeft => ("Đối thủ đã rời phòng hoặc mất mạng.", "Your opponent left or lost connection."),
+            Self::Desync => (
+                "Hai máy đã lệch trạng thái nên trận đấu dừng lại. Bấm Đấu lại để chơi trận mới.",
+                "The two games went out of sync, so the match stopped. Choose Rematch to play again.",
+            ),
+        };
+        tr(language, vi, en).to_owned()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
-    PlayOffline,
     HostRoom,
     JoinRoom(String),
-    SetJpegQuality(u8),
-    SetRenderQuality(RenderQuality),
-    SetStreamResolution(StreamResolution),
-    SetStreamFps(u8),
-    SetStreamPreset(StreamPreset),
-    SetAdaptiveQuality(bool),
-    SetHudMode(HudMode),
-    UpdateP1Binding(KeyAction, LogicalKey),
-    ResetP1Bindings,
-    Disconnect,
+    Rematch,
+    LeaveRoom,
     PickSwf,
-    DownloadSwf,
-    CancelSwfDownload,
+    SetBinding(KeyAction, LogicalKey),
+    ResetBindings,
+    SetDelay { auto: bool, frames: u8 },
+    SetRenderQuality(RenderQuality),
+    SetStageResolution(StageResolution),
+    SetLanguage(Language),
+    SetHud(bool),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct OverlayState {
     pub phase: OverlayPhase,
     pub menu_open: bool,
-    pub active_tab: OverlayTab,
-    pub show_hud: bool,
-    pub hud_mode: HudMode,
-    pub jpeg_quality: u8,
-    pub effective_jpeg_quality: u8,
-    pub auto_adaptive_quality: bool,
-    pub render_quality: RenderQuality,
-    pub stream_resolution: StreamResolution,
-    pub stream_fps: u8,
-    pub fps: f32,
-    pub frame_ms: f32,
-    pub rss_mb: u32,
-    pub join_ticket_input: String,
-    pub copied_feedback: bool,
+    pub tab: OverlayTab,
+    pub notice: Option<Notice>,
     pub telemetry: NetworkTelemetry,
-    pub stream_stats: StreamStats,
-    pub stream_health: StreamHealth,
-    pub waiting_for_video: bool,
-    pub error_message: Option<String>,
-    pub waiting_rebind: Option<KeyAction>,
-    pub show_keybinds: bool,
-    pub swf_download_progress: Option<(u64, u64)>,
+    pub input_delay: u8,
+    pub waiting_for_peer: bool,
+    pub room_code_input: String,
+    pub copied: bool,
+    /// The next key press is assigned to this action.
+    pub rebinding: Option<KeyAction>,
 }
 
 impl OverlayState {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        jpeg_quality: u8,
-        auto_adaptive_quality: bool,
-        render_quality: RenderQuality,
-        stream_resolution: StreamResolution,
-        stream_fps: u8,
-        hud_mode: HudMode,
-        menu_open: bool,
-    ) -> Self {
-        Self {
-            phase: OverlayPhase::Offline,
-            menu_open,
-            active_tab: OverlayTab::Play,
-            show_hud: hud_mode != HudMode::Off,
-            hud_mode,
-            jpeg_quality,
-            effective_jpeg_quality: jpeg_quality,
-            auto_adaptive_quality,
-            render_quality,
-            stream_resolution,
-            stream_fps,
-            fps: 0.0,
-            frame_ms: 0.0,
-            rss_mb: 0,
-            join_ticket_input: String::new(),
-            copied_feedback: false,
-            telemetry: NetworkTelemetry::default(),
-            stream_stats: StreamStats::default(),
-            stream_health: StreamHealth::Good,
-            waiting_for_video: false,
-            error_message: None,
-            waiting_rebind: None,
-            show_keybinds: false,
-            swf_download_progress: None,
-        }
+    pub fn show_notice(&mut self, notice: Notice) {
+        self.notice = Some(notice);
+        self.tab = OverlayTab::Play;
+        self.menu_open = true;
     }
 
-    pub fn current_preset(&self) -> StreamPreset {
-        match (self.stream_resolution, self.stream_fps, self.jpeg_quality) {
-            (StreamResolution::Standard, 30, 75) => StreamPreset::LowLatency,
-            (StreamResolution::Standard, 60, 82) => StreamPreset::Balanced,
-            (StreamResolution::Hd, 60, 90) => StreamPreset::CrispLan,
-            _ => StreamPreset::Custom,
-        }
+    pub fn toggle_menu(&mut self) {
+        self.menu_open = !self.menu_open;
+        self.rebinding = None;
     }
+}
+
+const fn tr<'a>(language: Language, vi: &'a str, en: &'a str) -> &'a str {
+    match language {
+        Language::Vietnamese => vi,
+        Language::English => en,
+    }
+}
+
+const fn action_label(language: Language, action: KeyAction) -> &'static str {
+    let (vi, en) = match action {
+        KeyAction::Up => ("Lên", "Up"),
+        KeyAction::Down => ("Xuống / đỡ", "Down / guard"),
+        KeyAction::Left => ("Trái", "Left"),
+        KeyAction::Right => ("Phải", "Right"),
+        KeyAction::Attack => ("Đánh", "Attack"),
+        KeyAction::Jump => ("Nhảy", "Jump"),
+        KeyAction::Dash => ("Lướt", "Dash"),
+        KeyAction::Skill => ("Kỹ năng", "Skill"),
+        KeyAction::Ultimate => ("Tuyệt kỹ", "Ultimate"),
+        KeyAction::Assist => ("Gọi trợ thủ", "Assist"),
+        KeyAction::Start => ("Bắt đầu", "Start"),
+        KeyAction::Back => ("Tạm dừng / quay lại", "Pause / back"),
+    };
+    tr(language, vi, en)
+}
+
+/// Installs fonts with Vietnamese coverage and the panel colours.
+pub fn install_style(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes) in [
+        ("noto", include_bytes!("../assets/NotoSans-Regular.ttf").as_slice()),
+        ("noto-bold", include_bytes!("../assets/NotoSans-Bold.ttf").as_slice()),
+    ] {
+        fonts.font_data.insert(name.into(), egui::FontData::from_static(bytes).into());
+    }
+    fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "noto".into());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("heading".into()), vec!["noto-bold".into(), "noto".into()]);
+    ctx.set_fonts(fonts);
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        for (text_style, size) in [
+            (egui::TextStyle::Body, 15.0),
+            (egui::TextStyle::Button, 15.0),
+            (egui::TextStyle::Small, 13.0),
+        ] {
+            style.text_styles.insert(text_style, egui::FontId::proportional(size));
+        }
+        style.text_styles.insert(
+            egui::TextStyle::Heading,
+            egui::FontId::new(20.0, egui::FontFamily::Name("heading".into())),
+        );
+        style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+        style.spacing.button_padding = Vec2::new(14.0, 7.0);
+        style.visuals.override_text_color = Some(TEXT);
+        style.visuals.extreme_bg_color = FIELD;
+        style.visuals.selection.bg_fill = ACCENT;
+        style.visuals.selection.stroke = Stroke::new(1.0, ON_ACCENT);
+        let widgets = &mut style.visuals.widgets;
+        for (state, fill, line) in [
+            (&mut widgets.inactive, FIELD, LINE),
+            (&mut widgets.hovered, Color32::from_rgb(52, 46, 42), MUTED),
+            (&mut widgets.active, Color32::from_rgb(62, 54, 48), ACCENT),
+        ] {
+            state.weak_bg_fill = fill;
+            state.bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, line);
+            state.corner_radius = CornerRadius::same(4);
+        }
+    });
 }
 
 pub fn draw_overlay(
     state: &mut OverlayState,
-    ctx: &egui::Context,
-    p1_bindings: &KeyBindingSet,
+    config: &AppConfig,
     has_swf: bool,
+    ctx: &egui::Context,
 ) -> Vec<OverlayAction> {
     let mut actions = Vec::new();
+    let lang = config.language;
 
-    if state.hud_mode != HudMode::Off && state.show_hud {
-        draw_corner_hud(state, ctx, &mut actions);
-    }
-
-    if state.waiting_for_video && matches!(state.phase, OverlayPhase::GuestViewing) {
-        egui::Area::new(egui::Id::unique("bvn_wait_video_banner"))
-            .anchor(Align2::CENTER_TOP, egui::vec2(0.0, 22.0))
-            .show(ctx, |ui| {
-                egui::Frame::window(ui.style())
-                    .fill(BG_PANEL)
-                    .stroke(Stroke::new(1.0, BORDER_ACCENT))
-                    .corner_radius(CornerRadius::same(8))
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Waiting for Host video stream...")
-                                    .color(TEXT_PRIMARY),
-                            );
-                            if danger_button(ui, "Disconnect").clicked() {
-                                actions.push(OverlayAction::Disconnect);
-                            }
-                        });
-                    });
-            });
+    match &state.phase {
+        OverlayPhase::Starting { percent } => banner(ctx, &match lang {
+            Language::Vietnamese => format!("Đang chuẩn bị trận đấu… {percent}%"),
+            Language::English => format!("Preparing the match… {percent}%"),
+        }),
+        OverlayPhase::Playing if state.waiting_for_peer => {
+            banner(ctx, tr(lang, "Đang chờ đối thủ…", "Waiting for your opponent…"));
+        }
+        OverlayPhase::Playing if config.show_hud && !state.menu_open => draw_hud(state, lang, ctx),
+        _ => {}
     }
 
     if !state.menu_open {
         return actions;
     }
-
-    let window_frame = egui::Frame::window(ctx.global_style().as_ref())
-        .fill(BG_PANEL.gamma_multiply(0.95))
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(egui::Margin::symmetric(14, 12));
-
-    egui::Window::new("Bleach vs Naruto 3.3 — Reborn")
-        .frame(window_frame)
-        .collapsible(false)
+    let frame = egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, LINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(20));
+    egui::Window::new("bvn-menu")
+        .title_bar(false)
         .resizable(false)
-        .anchor(Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .fixed_size(egui::vec2(470.0, 405.0))
+        .frame(frame)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .fixed_size(PANEL_SIZE)
         .show(ctx, |ui| {
-            // Navigation tabs + quick close hint.
+            ui.set_min_size(PANEL_SIZE);
             ui.horizontal(|ui| {
-                tab_button(ui, &mut state.active_tab, OverlayTab::Play, "Play & P2P");
-                tab_button(ui, &mut state.active_tab, OverlayTab::Settings, "Settings");
-                tab_button(ui, &mut state.active_tab, OverlayTab::Guide, "Guide");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("Close (F1)").clicked() {
+                for (tab, vi, en) in [
+                    (OverlayTab::Play, "Chơi mạng", "Online"),
+                    (OverlayTab::Controls, "Phím bấm", "Controls"),
+                    (OverlayTab::Settings, "Cài đặt", "Settings"),
+                ] {
+                    let selected = state.tab == tab;
+                    let label = RichText::new(tr(lang, vi, en)).color(if selected { ACCENT } else { MUTED });
+                    if ui.add(egui::Button::new(label.strong()).frame(false)).clicked() {
+                        state.tab = tab;
+                        state.rebinding = None;
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.button(tr(lang, "Đóng (F1)", "Close (F1)")).clicked() {
                         state.menu_open = false;
-                        state.waiting_rebind = None;
+                        state.rebinding = None;
                     }
                 });
             });
             ui.separator();
-
-            if let Some(err) = state.error_message.clone() {
-                card_frame(Color32::from_rgb(56, 26, 30), ACCENT_ERROR).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(err).color(Color32::from_rgb(255, 195, 195)));
-                        if ui.small_button("Dismiss").clicked() {
-                            state.error_message = None;
-                        }
-                    });
-                });
-                ui.add_space(6.0);
+            if let Some(notice) = &state.notice {
+                ui.add(egui::Label::new(RichText::new(notice.text(lang)).color(BAD)).wrap());
+                ui.add_space(4.0);
             }
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| match state.active_tab {
-                    OverlayTab::Play => draw_play_tab_ui(state, ui, ctx, has_swf, &mut actions),
-                    OverlayTab::Settings => {
-                        draw_settings_tab_ui(state, ui, p1_bindings, &mut actions)
-                    }
-                    OverlayTab::Guide => draw_guide_tab(ui, p1_bindings),
-                });
-
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("F1 Menu  ·  F2 Show/Hide HUD  ·  F3 Compact/Detailed")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            });
+            match state.tab {
+                OverlayTab::Play => draw_play(state, lang, has_swf, ui, &mut actions),
+                OverlayTab::Controls => draw_controls(state, config, ui, &mut actions),
+                OverlayTab::Settings => draw_settings(config, ui, &mut actions),
+            }
         });
-
     actions
 }
 
-fn tab_button(ui: &mut egui::Ui, active: &mut OverlayTab, tab: OverlayTab, label: &str) {
-    let selected = *active == tab;
-    let fill = if selected { ACCENT_PRIMARY } else { BG_CARD };
-    let text_color = if selected { Color32::WHITE } else { TEXT_SECONDARY };
-    let btn = egui::Button::new(RichText::new(label).color(text_color).strong())
-        .fill(fill)
-        .stroke(Stroke::new(
-            1.0,
-            if selected { BORDER_ACCENT } else { BORDER_SUBTLE },
-        ))
-        .corner_radius(CornerRadius::same(6));
-    if ui.add(btn).clicked() {
-        *active = tab;
-    }
-}
-
-fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(ACCENT_PRIMARY)
-            .stroke(Stroke::new(1.0, BORDER_ACCENT))
-            .corner_radius(CornerRadius::same(6))
-            .min_size(egui::vec2(108.0, 28.0)),
+        egui::Button::new(RichText::new(label).color(ON_ACCENT).strong())
+            .fill(ACCENT)
+            .stroke(Stroke::NONE),
     )
 }
 
-fn danger_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(label).color(Color32::WHITE).strong())
-            .fill(ACCENT_DANGER)
-            .stroke(Stroke::new(1.0, Color32::from_rgb(220, 96, 96)))
-            .corner_radius(CornerRadius::same(6)),
-    )
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(RichText::new(text).color(MUTED)).wrap());
 }
 
-fn card_frame(fill: Color32, border: Color32) -> egui::Frame {
-    egui::Frame::NONE
-        .fill(fill)
-        .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(10, 8))
-}
-
-fn draw_health_badge(ui: &mut egui::Ui, health: StreamHealth) {
-    let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
-    ui.painter()
-        .circle_filled(dot_rect.center(), 4.0, health.color());
-    ui.label(
-        RichText::new(health.label())
-            .strong()
-            .color(health.color()),
-    );
-}
-
-fn draw_preset_selector(state: &mut OverlayState, ui: &mut egui::Ui, actions: &mut Vec<OverlayAction>) {
-    let active_preset = state.current_preset();
-    ui.horizontal_wrapped(|ui| {
-        for preset in StreamPreset::SELECTABLE {
-            let selected = active_preset == preset;
-            let btn = egui::Button::new(
-                RichText::new(preset.label())
-                    .small()
-                    .color(if selected { Color32::WHITE } else { TEXT_PRIMARY }),
-            )
-            .fill(if selected { ACCENT_PRIMARY } else { BG_CARD })
-            .stroke(Stroke::new(
-                1.0,
-                if selected { BORDER_ACCENT } else { BORDER_SUBTLE },
-            ))
-            .corner_radius(CornerRadius::same(6));
-            if ui.add(btn).clicked() && !selected {
-                actions.push(OverlayAction::SetStreamPreset(preset));
-            }
-        }
-    });
-    ui.label(
-        RichText::new(active_preset.summary())
-            .small()
-            .color(TEXT_SECONDARY),
-    );
-}
-
-fn draw_stream_health_panel(state: &OverlayState, ui: &mut egui::Ui, is_guest: bool) {
-    let tel = &state.telemetry;
-    let st = &state.stream_stats;
-    let path = match tel.path_kind {
-        PathKind::Direct => "Direct P2P",
-        PathKind::Relayed => "Relayed (higher ping)",
-        PathKind::Unknown => "Negotiating...",
-    };
-    let mbps = st.bitrate_kbps as f32 / 1000.0;
-    let loss_pct = tel.loss_permille as f32 / 10.0;
-    let codec_label = if is_guest { "Decode" } else { "Encode" };
-
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Link:").strong().color(TEXT_PRIMARY));
-            draw_health_badge(ui, state.stream_health);
-            ui.label(RichText::new(format!("· {path}")).color(TEXT_SECONDARY));
-        });
-        ui.add_space(2.0);
-        egui::Grid::new("bvn_telemetry_grid")
-            .num_columns(2)
-            .spacing([18.0, 3.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("RTT / Jitter").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!("{} ms  (±{} ms)", tel.rtt_ms, tel.jitter_ms))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-
-                ui.label(RichText::new("Est. 1-way").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!("~{} ms", st.est_latency_ms))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-
-                let res_str = if st.width > 0 && st.height > 0 {
-                    format!("{}×{}", st.width, st.height)
-                } else {
-                    "—".to_string()
-                };
-                ui.label(RichText::new("Video Stream").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!("{:.0} fps · {} · {:.1} Mbps", st.stream_fps, res_str, mbps))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-
-                ui.label(RichText::new(codec_label).small().color(TEXT_SECONDARY));
-                let jitter_suffix = if is_guest {
-                    format!(" (frame ±{:.1} ms)", st.frame_jitter_ms)
-                } else {
-                    String::new()
-                };
-                ui.label(
-                    RichText::new(format!("{:.1} ms{jitter_suffix}", st.codec_ms))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-
-                ui.label(RichText::new("Loss / Drops").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!("{loss_pct:.1}% ({} pkts) · {} frames", tel.packets_lost, st.dropped_frames))
-                        .small()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.end_row();
-            });
+fn busy(ui: &mut egui::Ui, text: &str) {
+    ui.horizontal(|ui| {
+        ui.add(egui::Spinner::new().color(ACCENT));
+        ui.label(text);
     });
 }
 
-fn draw_guide_tab(ui: &mut egui::Ui, p1_bindings: &KeyBindingSet) {
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-        ui.label(RichText::new("Online 2P Quick Start").strong().color(TEXT_PRIMARY));
-        ui.add_space(2.0);
-        ui.label(RichText::new("1. Host (needs game.swf):").strong().color(ACCENT_SUCCESS));
-        ui.label(
-            RichText::new("   Open Play & P2P → Host Room → Copy Room Code → send to friend → select 2P VS inside BVN.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.add_space(2.0);
-        ui.label(RichText::new("2. Guest (no game.swf needed):").strong().color(Color32::from_rgb(135, 200, 255)));
-        ui.label(
-            RichText::new("   Open Play & P2P → paste Room Code (Ctrl+V) → Join. Your P1 keys control Player 2.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-    });
-    ui.add_space(6.0);
-
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-        ui.label(RichText::new("Default Controls").strong().color(TEXT_PRIMARY));
-        ui.add_space(2.0);
-        egui::Grid::new("bvn_guide_controls")
-            .striped(true)
-            .num_columns(3)
-            .spacing([14.0, 3.0])
-            .show(ui, |ui| {
-                ui.label(RichText::new("Action").small().strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new("P1 / Online").small().strong().color(TEXT_PRIMARY));
-                ui.label(RichText::new("P2 Offline").small().strong().color(TEXT_PRIMARY));
-                ui.end_row();
-
-                ui.label(RichText::new("Move").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!(
-                        "{} {} {} {}",
-                        p1_bindings.up.label(),
-                        p1_bindings.left.label(),
-                        p1_bindings.down.label(),
-                        p1_bindings.right.label()
-                    ))
-                    .small()
-                    .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new("↑ ← ↓ →").small().color(TEXT_PRIMARY));
-                ui.end_row();
-
-                ui.label(RichText::new("Attack / Jump / Dash").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {} / {}",
-                        p1_bindings.attack.label(),
-                        p1_bindings.jump.label(),
-                        p1_bindings.dash.label()
-                    ))
-                    .small()
-                    .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new("Num 1 / 2 / 3").small().color(TEXT_PRIMARY));
-                ui.end_row();
-
-                ui.label(RichText::new("Skill / Ult / Assist").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {} / {}",
-                        p1_bindings.skill.label(),
-                        p1_bindings.ultimate.label(),
-                        p1_bindings.assist.label()
-                    ))
-                    .small()
-                    .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new("Num 4 / 5 / 6").small().color(TEXT_PRIMARY));
-                ui.end_row();
-
-                ui.label(RichText::new("Start / Back").small().color(TEXT_SECONDARY));
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        p1_bindings.start.label(),
-                        p1_bindings.back.label()
-                    ))
-                    .small()
-                    .color(TEXT_PRIMARY),
-                );
-                ui.label(RichText::new("Num 0 / Backspace").small().color(TEXT_PRIMARY));
-                ui.end_row();
-            });
-    });
-    ui.add_space(6.0);
-
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-        ui.label(RichText::new("Lower Latency & Troubleshooting").strong().color(TEXT_PRIMARY));
-        ui.label(
-            RichText::new("• Internet play: pick Low Latency (WAN) preset (800×600 · 30fps · 75%). BVN animates natively at 30 Hz, so 60fps 1200×900 only inflates bandwidth.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.label(
-            RichText::new("• Keep Adaptive Quality ON so sudden lag/loss drops JPEG quality instead of freezing frames.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.label(
-            RichText::new("• Seeing Relayed? Both NATs blocked direct UDP. Allow UDP in firewall or play over LAN/closer network.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-        ui.label(
-            RichText::new("• Note: Host-Stream always sends Guest inputs to Host (~RTT/2 + encode latency). Avoid HD on RTT > 40ms.")
-                .small()
-                .color(TEXT_SECONDARY),
-        );
-    });
-}
-
-fn draw_corner_hud(
+fn draw_play(
     state: &mut OverlayState,
-    ctx: &egui::Context,
-    actions: &mut Vec<OverlayAction>,
-) {
-    let _ = actions;
-    let path = match state.telemetry.path_kind {
-        PathKind::Direct => "Direct",
-        PathKind::Relayed => "Relay",
-        PathKind::Unknown => "Syncing",
-    };
-    let streaming_role = match state.phase {
-        OverlayPhase::HostingStreaming => Some("HOST P1"),
-        OverlayPhase::GuestViewing => Some("GUEST P2"),
-        _ => None,
-    };
-
-    // Place HUD at bottom-center in the gap between P1 and P2 Qi gauges so top HP bars
-    // and title artwork remain completely unobstructed.
-    egui::Area::new(egui::Id::unique("bvn_corner_hud"))
-        .anchor(Align2::CENTER_BOTTOM, egui::vec2(0.0, -8.0))
-        .show(ctx, |ui| {
-            egui::Frame::NONE
-                .fill(BG_HUD.gamma_multiply(0.86))
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 4))
-                .show(ui, |ui| match (streaming_role, state.hud_mode) {
-                    (Some(role), HudMode::Compact) => {
-                        let tel = &state.telemetry;
-                        let st = &state.stream_stats;
-                        ui.horizontal(|ui| {
-                            draw_health_badge(ui, state.stream_health);
-                            ui.label(
-                                RichText::new(format!(
-                                    "· {role} · {path} · {}ms · {:.0}fps · F1 Menu · F3+",
-                                    tel.rtt_ms, st.stream_fps
-                                ))
-                                .small()
-                                .color(TEXT_PRIMARY),
-                            );
-                        });
-                    }
-                    (Some(role), HudMode::Detailed) => {
-                        let tel = &state.telemetry;
-                        let st = &state.stream_stats;
-                        let mbps = st.bitrate_kbps as f32 / 1000.0;
-                        let loss_pct = tel.loss_permille as f32 / 10.0;
-                        let perf = if state.fps > 0.0 && state.rss_mb > 0 {
-                            format!(" · app {:.0}fps {}MB", state.fps, state.rss_mb)
-                        } else {
-                            String::new()
-                        };
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                draw_health_badge(ui, state.stream_health);
-                                ui.label(
-                                    RichText::new(format!(
-                                        "· {role} · {path} · RTT {}ms (±{}ms) · 1-way ~{}ms · Q{}%",
-                                        tel.rtt_ms,
-                                        tel.jitter_ms,
-                                        st.est_latency_ms,
-                                        state.effective_jpeg_quality
-                                    ))
-                                    .small()
-                                    .color(TEXT_PRIMARY),
-                                );
-                            });
-                            ui.label(
-                                RichText::new(format!(
-                                    "{:.0}fps · {:.1}Mbps · codec {:.1}ms · loss {:.1}% · drop {}{perf} · F1 Menu · F2 Hide · F3 Compact",
-                                    st.stream_fps, mbps, st.codec_ms, loss_pct, st.dropped_frames
-                                ))
-                                .small()
-                                .color(TEXT_SECONDARY),
-                            );
-                        });
-                    }
-                    (None, _) => {
-                        let status = match state.phase {
-                            OverlayPhase::HostingWaiting { .. } => "Waiting for Guest...",
-                            OverlayPhase::HostingBinding => "Binding P2P...",
-                            OverlayPhase::Joining => "Connecting...",
-                            _ => "Offline",
-                        };
-                        let perf = if state.hud_mode == HudMode::Detailed && state.fps > 0.0 {
-                            format!(" · {:.0}fps {:.1}ms · {}MB", state.fps, state.frame_ms, state.rss_mb)
-                        } else {
-                            String::new()
-                        };
-                        ui.label(
-                            RichText::new(format!("{status}{perf} · F1 Menu · F2 Hide"))
-                                .small()
-                                .color(TEXT_PRIMARY),
-                        );
-                    }
-                    (Some(_), HudMode::Off) => {}
-                });
-        });
-}
-
-fn draw_play_tab_ui(
-    state: &mut OverlayState,
-    ui: &mut egui::Ui,
-    ctx: &egui::Context,
+    lang: Language,
     has_swf: bool,
+    ui: &mut egui::Ui,
     actions: &mut Vec<OverlayAction>,
 ) {
-    if !has_swf {
-        card_frame(Color32::from_rgb(46, 36, 22), ACCENT_WARN).show(ui, |ui| {
-            if let Some((done, total)) = state.swf_download_progress {
-                let frac = if total > 0 {
-                    (done as f32 / total as f32).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                ui.add(egui::ProgressBar::new(frac).text(format!(
-                    "Downloading game.swf: {:.1} / {:.1} MB ({:.0}%)",
-                    done as f64 / 1_048_576.0,
-                    total as f64 / 1_048_576.0,
-                    frac * 100.0
-                )));
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel Download").clicked() {
-                        actions.push(OverlayAction::CancelSwfDownload);
-                    }
-                    if ui.button("Pick local game.swf...").clicked() {
-                        actions.push(OverlayAction::PickSwf);
-                    }
-                });
-                ui.label(
-                    RichText::new("Tip: Joining a Host as Guest works right away without game.swf.")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            } else {
-                ui.label(
-                    RichText::new("No local game.swf loaded")
-                        .strong()
-                        .color(ACCENT_WARN),
-                );
-                ui.label(
-                    RichText::new("Host / Offline needs game.swf. Guest can join a Room Code without it.")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-                ui.horizontal(|ui| {
-                    if primary_button(ui, "Auto-Download SWF").clicked() {
-                        actions.push(OverlayAction::DownloadSwf);
-                    }
-                    if ui.button("Select file...").clicked() {
-                        actions.push(OverlayAction::PickSwf);
-                    }
-                });
-            }
-        });
-        ui.add_space(8.0);
-    }
-
+    let cancel = tr(lang, "Huỷ", "Cancel");
     match state.phase.clone() {
+        OverlayPhase::Offline if !has_swf => {
+            ui.heading(tr(lang, "Chọn file game", "Choose the game file"));
+            hint(ui, tr(
+                lang,
+                "Ứng dụng chạy bản Bleach vs Naruto 3.3 có sẵn trên máy bạn. Hãy chỉ tới file game.swf của bạn; lần sau ứng dụng sẽ tự nhớ.",
+                "This app runs the copy of Bleach vs Naruto 3.3 you already have. Point it to your game.swf; it will be remembered.",
+            ));
+            ui.add_space(8.0);
+            if primary(ui, tr(lang, "Chọn game.swf", "Choose game.swf")).clicked() {
+                actions.push(OverlayAction::PickSwf);
+            }
+        }
         OverlayPhase::Offline => {
-            card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-                ui.label(RichText::new("Start Playing").strong().color(TEXT_PRIMARY));
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    if has_swf && primary_button(ui, "Play Offline").clicked() {
-                        actions.push(OverlayAction::PlayOffline);
-                    }
-                    let host_resp = if has_swf {
-                        ui.add(
-                            egui::Button::new(RichText::new("Host Room").color(TEXT_PRIMARY).strong())
-                                .fill(Color32::from_rgb(35, 92, 68))
-                                .stroke(Stroke::new(1.0, ACCENT_SUCCESS))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(egui::vec2(108.0, 28.0)),
-                        )
-                    } else {
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("Host Room (needs SWF)")
-                                .min_size(egui::vec2(140.0, 28.0)),
-                        )
-                    };
-                    if host_resp.clicked() {
-                        actions.push(OverlayAction::HostRoom);
-                    }
-                });
+            ui.heading(tr(lang, "Mời bạn vào phòng", "Invite a friend"));
+            hint(ui, tr(
+                lang,
+                "Bạn là P1. Gửi mã phòng cho bạn bè, trận đấu tự bắt đầu khi họ vào.",
+                "You play as P1. Send the room code; the match starts once your friend joins.",
+            ));
+            if primary(ui, tr(lang, "Tạo phòng", "Create room")).clicked() {
+                state.copied = false;
+                actions.push(OverlayAction::HostRoom);
+            }
+            ui.add_space(16.0);
+            ui.heading(tr(lang, "Vào phòng của bạn bè", "Join a friend"));
+            ui.horizontal(|ui| {
+                let field = egui::TextEdit::singleline(&mut state.room_code_input)
+                    .hint_text(tr(lang, "Dán mã phòng vào đây", "Paste the room code here"))
+                    .desired_width(300.0)
+                    .margin(Margin::symmetric(10, 8));
+                let response = ui.add(field);
+                let submitted =
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if ui.button(tr(lang, "Vào phòng", "Join")).clicked() || submitted {
+                    actions.push(OverlayAction::JoinRoom(state.room_code_input.trim().to_owned()));
+                }
             });
-            ui.add_space(8.0);
-
-            card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-                ui.label(RichText::new("Join Online Room (Guest = Player 2)").strong().color(TEXT_PRIMARY));
-                ui.label(
-                    RichText::new("Paste your friend's Room Code (Ctrl+V), then click Join.")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.join_ticket_input)
-                            .hint_text("endpoint1...")
-                            .desired_width(280.0),
-                    );
-                    if !state.join_ticket_input.is_empty() && ui.small_button("Clear").clicked() {
-                        state.join_ticket_input.clear();
-                    }
-                    if primary_button(ui, "Join").clicked() {
-                        actions.push(OverlayAction::JoinRoom(state.join_ticket_input.clone()));
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            ui.label(RichText::new("Quick Stream Preset (for Hosting)").small().color(TEXT_SECONDARY));
-            draw_preset_selector(state, ui, actions);
-        }
-        OverlayPhase::HostingBinding => {
-            card_frame(BG_CARD, BORDER_ACCENT).show(ui, |ui| {
-                ui.label(RichText::new("Binding P2P endpoint...").strong().color(TEXT_PRIMARY));
-                ui.add_space(4.0);
-                if danger_button(ui, "Cancel").clicked() {
-                    actions.push(OverlayAction::Disconnect);
+            ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                if ui.button(tr(lang, "Đổi file game…", "Change game file…")).clicked() {
+                    actions.push(OverlayAction::PickSwf);
                 }
             });
         }
-        OverlayPhase::HostingWaiting { ticket } => {
-            card_frame(BG_CARD, ACCENT_SUCCESS).show(ui, |ui| {
-                ui.label(
-                    RichText::new("Room Ready — Share Code with Guest")
-                        .strong()
-                        .color(ACCENT_SUCCESS),
-                );
-                ui.add_space(4.0);
-                let mut ro = ticket.clone();
-                ui.add(
-                    egui::TextEdit::multiline(&mut ro)
-                        .desired_rows(3)
-                        .desired_width(420.0),
-                );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let copy_label = if state.copied_feedback {
-                        "Copied!"
-                    } else {
-                        "Copy Room Code"
-                    };
-                    if primary_button(ui, copy_label).clicked() {
-                        ctx.copy_text(ticket.clone());
-                        state.copied_feedback = true;
-                    }
-                    if danger_button(ui, "Cancel Room").clicked() {
-                        state.copied_feedback = false;
-                        actions.push(OverlayAction::Disconnect);
-                    }
-                });
-            });
+        OverlayPhase::CreatingRoom => {
+            busy(ui, tr(lang, "Đang tạo phòng…", "Creating the room…"));
+            if ui.button(cancel).clicked() {
+                actions.push(OverlayAction::LeaveRoom);
+            }
         }
-        OverlayPhase::Joining => {
-            card_frame(BG_CARD, BORDER_ACCENT).show(ui, |ui| {
-                ui.label(
-                    RichText::new("Hole punching & connecting to Host...")
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new("Establishing direct UDP path (falls back to relay automatically).")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(4.0);
-                if danger_button(ui, "Cancel").clicked() {
-                    actions.push(OverlayAction::Disconnect);
+        OverlayPhase::WaitingForGuest { ticket } => {
+            ui.heading(tr(lang, "Phòng đã sẵn sàng", "Your room is ready"));
+            hint(ui, tr(
+                lang,
+                "Sao chép mã rồi gửi cho bạn bè. Giữ cửa sổ này mở trong lúc chờ.",
+                "Copy the code and send it to your friend. Keep this window open while you wait.",
+            ));
+            let mut shown = ticket.as_str();
+            ui.add(egui::TextEdit::singleline(&mut shown).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
+            ui.horizontal(|ui| {
+                let label = if state.copied {
+                    tr(lang, "Đã sao chép", "Copied")
+                } else {
+                    tr(lang, "Sao chép mã", "Copy code")
+                };
+                if primary(ui, label).clicked() {
+                    ui.ctx().copy_text(ticket.clone());
+                    state.copied = true;
+                }
+                if ui.button(tr(lang, "Đóng phòng", "Close room")).clicked() {
+                    actions.push(OverlayAction::LeaveRoom);
                 }
             });
+            ui.add_space(8.0);
+            busy(ui, tr(lang, "Đang chờ bạn bè vào phòng…", "Waiting for your friend…"));
         }
-        OverlayPhase::HostingStreaming => {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("HOST · PLAYER 1")
-                        .strong()
-                        .color(ACCENT_SUCCESS),
-                );
-                ui.label(
-                    RichText::new("Pick 2P VS inside BVN — Guest controls Player 2.")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
-            });
-            ui.add_space(4.0);
-            draw_stream_health_panel(state, ui, false);
-            ui.add_space(6.0);
-            ui.label(RichText::new("Live Preset").small().color(TEXT_SECONDARY));
-            draw_preset_selector(state, ui, actions);
-            ui.add_space(6.0);
-            if danger_button(ui, "Disconnect").clicked() {
-                actions.push(OverlayAction::Disconnect);
+        OverlayPhase::Joining | OverlayPhase::Connecting => {
+            busy(ui, tr(lang, "Đang kết nối…", "Connecting…"));
+            if ui.button(cancel).clicked() {
+                actions.push(OverlayAction::LeaveRoom);
             }
         }
-        OverlayPhase::GuestViewing => {
+        OverlayPhase::Starting { .. } | OverlayPhase::Playing => {
+            ui.heading(tr(lang, "Đang trong phòng", "In a room"));
+            ui.label(link_summary(state, lang));
+            hint(ui, tr(
+                lang,
+                "Trận đấu vẫn chạy khi mở bảng này. Đấu lại sẽ đưa cả hai về màn chọn nhân vật.",
+                "The match keeps running while this is open. Rematch takes both players to character select.",
+            ));
+            ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("GUEST · PLAYER 2")
-                        .strong()
-                        .color(Color32::from_rgb(135, 200, 255)),
-                );
-                ui.label(
-                    RichText::new("Your local P1 keys drive Player 2 in real time.")
-                        .small()
-                        .color(TEXT_SECONDARY),
-                );
+                if primary(ui, tr(lang, "Đấu lại", "Rematch")).clicked() {
+                    actions.push(OverlayAction::Rematch);
+                }
+                if ui.button(tr(lang, "Rời phòng", "Leave room")).clicked() {
+                    actions.push(OverlayAction::LeaveRoom);
+                }
             });
-            ui.add_space(4.0);
-            draw_stream_health_panel(state, ui, true);
-            ui.add_space(6.0);
-            if danger_button(ui, "Disconnect").clicked() {
-                actions.push(OverlayAction::Disconnect);
-            }
         }
     }
 }
 
-fn draw_settings_tab_ui(
+fn draw_controls(
     state: &mut OverlayState,
+    config: &AppConfig,
     ui: &mut egui::Ui,
-    p1_bindings: &KeyBindingSet,
     actions: &mut Vec<OverlayAction>,
 ) {
-    let is_guest = matches!(state.phase, OverlayPhase::GuestViewing);
-
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
-        ui.label(RichText::new("Stream Quality & Latency").strong().color(TEXT_PRIMARY));
-        if is_guest {
-            ui.label(
-                RichText::new("Controlled by Host while viewing a remote stream.")
-                    .small()
-                    .color(TEXT_SECONDARY),
-            );
-        } else {
-            draw_preset_selector(state, ui, actions);
-            ui.add_space(6.0);
-
-            let mut adaptive = state.auto_adaptive_quality;
-            if ui
-                .checkbox(&mut adaptive, "Adaptive Quality (auto-lowers JPEG quality on lag/loss)")
-                .changed()
-            {
-                state.auto_adaptive_quality = adaptive;
-                actions.push(OverlayAction::SetAdaptiveQuality(adaptive));
+    let lang = config.language;
+    hint(ui, tr(
+        lang,
+        "Chơi mạng luôn dùng bộ phím này, dù bạn là P1 hay P2. Bấm vào một phím để đổi. Tay cầm được nhận tự động.",
+        "Online play always uses these keys, whether you are P1 or P2. Click a key to change it. Gamepads work automatically.",
+    ));
+    let duplicates = config.p1_bindings.duplicate_keys();
+    egui::Grid::new("bindings").num_columns(4).spacing(Vec2::new(14.0, 6.0)).show(ui, |ui| {
+        for (i, action) in KeyAction::ALL.into_iter().enumerate() {
+            let key = config.p1_bindings.key_for(action);
+            ui.label(action_label(lang, action));
+            let waiting = state.rebinding == Some(action);
+            let text = if waiting { tr(lang, "Nhấn phím…", "Press a key…") } else { key.label() };
+            let color = if waiting {
+                ACCENT
+            } else if duplicates.contains(&key) {
+                BAD
+            } else {
+                TEXT
+            };
+            let button = egui::Button::new(RichText::new(text).color(color)).min_size(Vec2::new(92.0, 30.0));
+            if ui.add(button).clicked() {
+                state.rebinding = Some(action);
             }
-            if state.auto_adaptive_quality && state.effective_jpeg_quality != state.jpeg_quality {
-                ui.label(
-                    RichText::new(format!(
-                        "Active quality trimmed to {}% (target {}%) to reduce lag.",
-                        state.effective_jpeg_quality, state.jpeg_quality
-                    ))
-                    .small()
-                    .color(ACCENT_WARN),
-                );
+            if i % 2 == 1 {
+                ui.end_row();
             }
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Resolution:").small().color(TEXT_SECONDARY));
-                for res in StreamResolution::ALL {
-                    if ui
-                        .selectable_label(state.stream_resolution == res, res.label())
-                        .clicked()
-                        && state.stream_resolution != res
-                    {
-                        state.stream_resolution = res;
-                        actions.push(OverlayAction::SetStreamResolution(res));
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Stream FPS:").small().color(TEXT_SECONDARY));
-                for fps in [30u8, 60u8] {
-                    if ui
-                        .selectable_label(state.stream_fps == fps, format!("{fps} FPS"))
-                        .clicked()
-                        && state.stream_fps != fps
-                    {
-                        state.stream_fps = fps;
-                        actions.push(OverlayAction::SetStreamFps(fps));
-                    }
-                }
-            });
-            let mut quality = state.jpeg_quality;
-            let chroma = chroma_label_for_quality(quality);
-            let slider_label = format!("JPEG {quality}% ({chroma})");
-            if ui
-                .add(
-                    egui::Slider::new(&mut quality, MIN_JPEG_QUALITY..=MAX_JPEG_QUALITY)
-                        .text(slider_label),
-                )
-                .changed()
-            {
-                actions.push(OverlayAction::SetJpegQuality(quality));
-            }
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Flash Quality:").small().color(TEXT_SECONDARY));
-                for q in RenderQuality::ALL {
-                    if ui
-                        .selectable_label(state.render_quality == q, q.label())
-                        .clicked()
-                        && state.render_quality != q
-                    {
-                        state.render_quality = q;
-                        actions.push(OverlayAction::SetRenderQuality(q));
-                    }
-                }
-            });
         }
     });
-    ui.add_space(6.0);
+    if !duplicates.is_empty() {
+        ui.colored_label(BAD, tr(lang, "Có phím đang dùng cho hai việc.", "A key is used for two actions."));
+    }
+    if ui.button(tr(lang, "Về mặc định", "Reset to defaults")).clicked() {
+        actions.push(OverlayAction::ResetBindings);
+    }
+}
 
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
+fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<OverlayAction>) {
+    let lang = config.language;
+    egui::Grid::new("settings").num_columns(2).spacing(Vec2::new(24.0, 14.0)).show(ui, |ui| {
+        ui.label(tr(lang, "Độ nét", "Sharpness"));
         ui.horizontal(|ui| {
-            ui.label(RichText::new("HUD Mode (F2 / F3):").strong().color(TEXT_PRIMARY));
-            for mode in HudMode::ALL {
-                if ui
-                    .selectable_label(state.hud_mode == mode, mode.label())
-                    .clicked()
-                    && state.hud_mode != mode
-                {
-                    state.hud_mode = mode;
-                    state.show_hud = mode != HudMode::Off;
-                    actions.push(OverlayAction::SetHudMode(mode));
+            for resolution in StageResolution::ALL {
+                if ui.selectable_label(config.stage_resolution == resolution, resolution.label()).clicked() {
+                    actions.push(OverlayAction::SetStageResolution(resolution));
                 }
             }
         });
-    });
-    ui.add_space(6.0);
+        ui.end_row();
 
-    card_frame(BG_CARD, BORDER_SUBTLE).show(ui, |ui| {
+        ui.label(tr(lang, "Khử răng cưa", "Smoothing"));
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Local Keybinds (P1 / Guest)").strong().color(TEXT_PRIMARY));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.small_button("Reset Defaults").clicked() {
-                    state.waiting_rebind = None;
-                    actions.push(OverlayAction::ResetP1Bindings);
+            for (quality, vi, en) in [
+                (RenderQuality::Low, "Tắt", "Off"),
+                (RenderQuality::Medium, "Vừa", "Medium"),
+                (RenderQuality::High, "Cao", "High"),
+            ] {
+                if ui.selectable_label(config.render_quality == quality, tr(lang, vi, en)).clicked() {
+                    actions.push(OverlayAction::SetRenderQuality(quality));
                 }
-            });
+            }
         });
-        let dups = p1_bindings.duplicate_keys();
-        if !dups.is_empty() {
-            let names: Vec<&str> = dups.iter().map(|k| k.label()).collect();
-            ui.label(
-                RichText::new(format!("Duplicate key conflict: {}", names.join(", ")))
-                    .small()
-                    .color(ACCENT_WARN),
-            );
+        ui.end_row();
+
+        ui.label(tr(lang, "Độ trễ phím khi tạo phòng", "Input delay when hosting"));
+        ui.vertical(|ui| {
+            let (mut auto, mut frames) = (config.auto_delay, config.input_delay);
+            let mut changed = ui.checkbox(&mut auto, tr(lang, "Tự chọn theo ping", "Match the connection")).changed();
+            changed |= ui
+                .add_enabled(!auto, egui::Slider::new(&mut frames, MIN_INPUT_DELAY..=MAX_INPUT_DELAY))
+                .changed();
+            if changed {
+                actions.push(OverlayAction::SetDelay { auto, frames });
+            }
+        });
+        ui.end_row();
+
+        ui.label(tr(lang, "Trạng thái mạng trong trận", "Connection status in match"));
+        let mut show = config.show_hud;
+        if ui.checkbox(&mut show, tr(lang, "Hiện (F2)", "Show (F2)")).changed() {
+            actions.push(OverlayAction::SetHud(show));
         }
-        ui.add_space(2.0);
-        egui::Grid::new("bvn_rebind_grid")
-            .num_columns(4)
-            .spacing([10.0, 4.0])
-            .show(ui, |ui| {
-                for pair in KeyAction::ALL.chunks(2) {
-                    for &action in pair {
-                        ui.label(RichText::new(action.label()).small().color(TEXT_SECONDARY));
-                        let is_waiting = state.waiting_rebind == Some(action);
-                        let label = if is_waiting {
-                            "Press key...".to_string()
-                        } else {
-                            p1_bindings.key_for(action).label().to_string()
-                        };
-                        let btn = egui::Button::new(
-                            RichText::new(label)
-                                .small()
-                                .color(if is_waiting { Color32::WHITE } else { TEXT_PRIMARY }),
-                        )
-                        .fill(if is_waiting { ACCENT_PRIMARY } else { BG_PANEL })
-                        .min_size(egui::vec2(72.0, 20.0));
-                        if ui.add(btn).clicked() {
-                            state.waiting_rebind = Some(action);
-                        }
-                    }
-                    ui.end_row();
+        ui.end_row();
+
+        ui.label("Ngôn ngữ / Language");
+        ui.horizontal(|ui| {
+            for (language, label) in [(Language::Vietnamese, "Tiếng Việt"), (Language::English, "English")] {
+                if ui.selectable_label(lang == language, label).clicked() {
+                    actions.push(OverlayAction::SetLanguage(language));
                 }
-            });
+            }
+        });
+        ui.end_row();
     });
+}
+
+fn link_summary(state: &OverlayState, lang: Language) -> String {
+    let telemetry = &state.telemetry;
+    let path = match telemetry.path_kind {
+        PathKind::Direct => tr(lang, "trực tiếp", "direct"),
+        PathKind::Relayed => tr(lang, "qua máy trung chuyển", "relayed"),
+        PathKind::Unknown => tr(lang, "đang dò đường", "finding a route"),
+    };
+    let (ping, delay) = (telemetry.rtt_ms, state.input_delay);
+    match lang {
+        Language::Vietnamese => format!("Ping {ping} ms, trễ phím {delay}, {path}"),
+        Language::English => format!("Ping {ping} ms, input delay {delay}, {path}"),
+    }
+}
+
+/// Small line between the two energy bars, the only free spot in the game's own HUD.
+fn draw_hud(state: &OverlayState, lang: Language, ctx: &egui::Context) {
+    let telemetry = &state.telemetry;
+    let color = if telemetry.rtt_ms > 120 || telemetry.loss_permille >= 50 {
+        BAD
+    } else if telemetry.rtt_ms > 70 || telemetry.loss_permille >= 20 {
+        ACCENT
+    } else {
+        GOOD
+    };
+    egui::Area::new(egui::Id::unique("bvn-hud"))
+        .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -6.0))
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(PANEL.gamma_multiply(0.8))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| ui.label(RichText::new(link_summary(state, lang)).small().color(color)));
+        });
+}
+
+fn banner(ctx: &egui::Context, text: &str) {
+    egui::Area::new(egui::Id::unique("bvn-banner"))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, ACCENT))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| ui.heading(text));
+        });
 }

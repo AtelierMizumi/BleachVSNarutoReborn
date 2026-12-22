@@ -1,3 +1,4 @@
+pub mod boot;
 pub mod input;
 pub mod ruffle_backend;
 pub mod sync_audio;

@@ -32,6 +32,7 @@ winit = "0.30.13"
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
+gilrs = "0.11.2"
 cpal = "0.16.0"
 clap = { version = "4", features = ["derive"] }
 slotmap = "1.1.1"
@@ -39,11 +40,9 @@ dirs = "6.0"
 rfd = "0.15"
 toml = "1.0"
 tempfile = "3"
-reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
 ruffle_core = { path = "third_party/ruffle/core" }
 ruffle_render = { path = "third_party/ruffle/render" }
 ruffle_render_wgpu = { path = "third_party/ruffle/render/wgpu" }
-ruffle_frontend_utils = { path = "third_party/ruffle/frontend-utils", features = ["cpal", "fs", "navigator"] }
 
 [profile.release]
 lto = "thin"

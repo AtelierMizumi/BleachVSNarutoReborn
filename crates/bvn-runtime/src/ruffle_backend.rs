@@ -43,6 +43,9 @@ use crate::input::{InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey};
 use crate::{GameRuntime, RuntimeError, RuntimeMode};
 
 const FIXED_FRAME_MS: f64 = 1000.0 / 60.0;
+/// A full collection takes tens of milliseconds, while waiting longer lets removed clips pile up
+/// and slow every tick. Both peers must use the same value.
+const GC_INTERVAL_TICKS: u32 = 600;
 
 /// Flash vector/filter rendering quality exposed cleanly outside Ruffle types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -882,8 +885,7 @@ impl RuffleRuntime {
         let player = builder.build();
         if let Ok(mut guard) = player.lock()
         {
-            let interval = std::env::var("BVN_GC").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
-            guard.set_gc_interval(Some(interval));
+            guard.set_gc_interval(Some(GC_INTERVAL_TICKS));
         }
         self.player = Some(player);
         self.online = matches!(mode, RuntimeMode::Online { .. });

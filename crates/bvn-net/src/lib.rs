@@ -100,6 +100,25 @@ pub enum NetEvent {
     Disconnected(String),
 }
 
+/// Artificial network conditions for testing, applied to outgoing input packets.
+#[derive(Debug, Clone, Copy)]
+pub struct Impairment {
+    pub delay_ms: u32,
+    /// Extra delay between zero and this, different for every packet.
+    pub jitter_ms: u32,
+    pub loss_percent: u32,
+}
+
+impl Impairment {
+    /// Parses `delay,jitter,loss` from `BVN_NET_SIM`; absent in normal use.
+    fn from_env() -> Option<Self> {
+        let value = std::env::var("BVN_NET_SIM").ok()?;
+        let mut parts = value.split(',').map(|part| part.trim().parse().unwrap_or(0));
+        let mut next = || parts.next().unwrap_or(0);
+        Some(Self { delay_ms: next(), jitter_ms: next(), loss_percent: next() })
+    }
+}
+
 /// Non-blocking handle used by the 60 FPS game loop to communicate with the
 /// background `iroh` P2P session tasks.
 pub struct PeerSession {
@@ -523,6 +542,8 @@ fn spawn_session(
         rt_handle
             .spawn(async move {
                 let mut ctrl_send = ctrl_send;
+                let impairment = Impairment::from_env();
+                let mut dice = 0x9E37_79B9u32;
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         NetCommand::SendControl(msg) => {
@@ -536,7 +557,22 @@ fn spawn_session(
                                 let mut payload = Vec::with_capacity(1 + encoded.len());
                                 payload.push(DATAGRAM_KIND_LOCKSTEP);
                                 payload.extend_from_slice(&encoded);
-                                send_datagram_or_uni(&conn_out, payload, STREAM_KIND_INPUT_FALLBACK);
+                                let Some(sim) = impairment else {
+                                    send_datagram_or_uni(&conn_out, payload, STREAM_KIND_INPUT_FALLBACK);
+                                    continue;
+                                };
+                                dice ^= dice << 13;
+                                dice ^= dice >> 17;
+                                dice ^= dice << 5;
+                                if dice % 100 < sim.loss_percent {
+                                    continue;
+                                }
+                                let wait = sim.delay_ms + (dice >> 8) % (sim.jitter_ms + 1);
+                                let conn = conn_out.clone();
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(wait.into())).await;
+                                    send_datagram_or_uni(&conn, payload, STREAM_KIND_INPUT_FALLBACK);
+                                });
                             }
                         }
                         NetCommand::Shutdown => {
