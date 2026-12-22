@@ -31,6 +31,298 @@ index adea4a13..b5d2ca45 100644
              .duration_since(self.context.start_time)
              .as_millis() as u32;
          let result = time.wrapping_add(*self.context.time_offset);
+diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
+index 6a0c92a1..d5e37e60 100644
+--- a/core/src/avm2/dynamic_map.rs
++++ b/core/src/avm2/dynamic_map.rs
+@@ -3,7 +3,6 @@ use crate::string::AvmString;
+ use fnv::FnvBuildHasher;
+ use gc_arena::Collect;
+ use hashbrown::HashTable;
+-use hashbrown::hash_table::Entry;
+ use std::cell::Cell;
+ use std::hash::{BuildHasher, Hash};
+ 
+@@ -28,18 +27,22 @@ pub enum DynamicKey<'gc> {
+ 
+ /// A HashMap designed for dynamic properties on an object.
+ ///
+-/// Uses `HashTable` directly to expose stable bucket indices, which are
+-/// needed for correct iteration when entries are added or removed mid-iteration.
++/// Entries live in insertion order in `slots`, and `table` only finds them by key. Enumeration
++/// follows the slots, so it depends neither on the addresses of object keys nor on the platform's
++/// hash table implementation; both would make two lockstep peers run scripts in different orders.
++/// Removal leaves an empty slot behind, which keeps slot indices stable during iteration.
+ #[derive(Debug, Clone, Collect)]
+ #[collect(no_drop)]
+ pub struct DynamicMap<K, V> {
+-    table: HashTable<(K, DynamicProperty<V>)>,
++    slots: Vec<Option<(K, DynamicProperty<V>)>>,
++    #[collect(require_static)]
++    table: HashTable<usize>,
+     #[collect(require_static)]
+     hasher: FnvBuildHasher,
+     // The last index that was given back to flash
+     #[collect(require_static)]
+     public_index: Cell<usize>,
+-    // The actual bucket index that represents where an item is in the table
++    // The slot index that represents where an item is in the table
+     #[collect(require_static)]
+     real_index: Cell<usize>,
+ }
+@@ -57,6 +60,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+ 
+     pub fn new() -> Self {
+         Self {
++            slots: Vec::new(),
+             table: HashTable::new(),
+             hasher: FnvBuildHasher::default(),
+             public_index: Cell::new(0),
+@@ -64,24 +68,32 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         }
+     }
+ 
+-    pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
+-        let hash = self.hash_key(key);
++    /// Returns the slot holding `key`.
++    fn find(&self, key: &K) -> Option<usize> {
++        let slots = &self.slots;
++        self.table
++            .find(self.hash_key(key), |&i| {
++                slots[i].as_ref().is_some_and(|(k, _)| k == key)
++            })
++            .copied()
++    }
+ 
+-        self.table.find(hash, |(k, _)| k == key).map(|(_, v)| v)
++    pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
++        self.find(key)
++            .and_then(|i| self.slots[i].as_ref())
++            .map(|(_, v)| v)
+     }
+ 
+     pub fn contains_key(&self, key: &K) -> bool {
+-        let hash = self.hash_key(key);
+-
+-        self.table.find(hash, |(k, _)| k == key).is_some()
++        self.find(key).is_some()
+     }
+ 
+     pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
+-        self.table.iter().map(|(k, v)| (k, v))
++        self.slots.iter().flatten().map(|(k, v)| (k, v))
+     }
+ 
+     pub fn keys(&self) -> impl Iterator<Item = &K> {
+-        self.table.iter().map(|(k, _)| k)
++        self.slots.iter().flatten().map(|(k, _)| k)
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -92,14 +104,14 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         self.table.is_empty()
+     }
+ 
+-    /// Gets the bucket index from the current public index.
++    /// Gets the slot index from the current public index.
+     /// Returns `None` if the index is out of bounds.
+     fn public_to_real_index(&self, index: usize) -> Option<usize> {
+         let mut count = 0;
+-        let num_buckets = self.table.num_buckets();
++        let num_slots = self.slots.len();
+ 
+-        for i in 0..num_buckets {
+-            if let Some((_, v)) = self.table.get_bucket(i)
++        for i in 0..num_slots {
++            if let Some((_, v)) = self.slots[i].as_ref()
+                 && v.enumerable
+             {
+                 count += 1;
+@@ -114,45 +126,49 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+     }
+ 
+     pub fn insert(&mut self, key: K, new_value: V) {
+-        let hash = self.hash_key(&key);
+-
+-        match self
+-            .table
+-            .entry(hash, |(k, _)| *k == key, |(k, _)| self.hasher.hash_one(k))
+-        {
+-            Entry::Occupied(mut occupied) => {
+-                // NOTE: When inserting a new value into an already-occupied entry,
+-                // the value of the `enumerable` field isn't reset to `true`
+-                occupied.get_mut().1.value = new_value;
++        if let Some(i) = self.find(&key) {
++            // NOTE: When inserting a new value into an already-occupied entry,
++            // the value of the `enumerable` field isn't reset to `true`
++            if let Some((_, prop)) = &mut self.slots[i] {
++                prop.value = new_value;
+             }
+-            Entry::Vacant(vacant) => {
+-                vacant.insert((
+-                    key,
+-                    DynamicProperty {
+-                        value: new_value,
+-                        enumerable: true,
+-                    },
+-                ));
++            return;
++        }
++
++        // Reclaim empty slots only when the storage would grow anyway, like a rehash.
++        if self.slots.len() == self.slots.capacity() && self.table.len() < self.slots.len() {
++            self.slots.retain(Option::is_some);
++            self.table.clear();
++            for i in 0..self.slots.len() {
++                self.index_slot(i);
+             }
+         }
++
++        self.slots.push(Some((
++            key,
++            DynamicProperty {
++                value: new_value,
++                enumerable: true,
++            },
++        )));
++        self.index_slot(self.slots.len() - 1);
+     }
+ 
+-    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
+-        let hash = self.hash_key(key);
++    /// Makes the entry in slot `i` findable by its key.
++    fn index_slot(&mut self, i: usize) {
++        let (slots, hasher) = (&self.slots, &self.hasher);
++        let hash_of = |i: usize| slots[i].as_ref().map_or(0, |(k, _)| hasher.hash_one(k));
++        self.table.insert_unique(hash_of(i), i, |&i| hash_of(i));
++    }
+ 
+-        match self.table.find_entry(hash, |(k, _)| k == key) {
+-            Ok(occupied) => Some(occupied.remove().0.1),
+-            Err(_) => None,
++    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
++        let i = self.find(key)?;
++        if let Ok(entry) = self.table.find_entry(self.hash_key(key), |&other| other == i) {
++            entry.remove();
+         }
++        self.slots[i].take().map(|(_, v)| v)
+     }
+ 
+-    // NOTE: Per the docs on `HashTable::find_bucket_index`, bucket indices are
+-    // "only meaningful as long as the table is not resized and no entries are
+-    // added or removed". The current implementation uses tombstones and never
+-    // moves elements, so indices of other entries are preserved on removal in
+-    // practice, but this is not a guaranteed API contract and should not be
+-    // relied on long-term.
+-    // https://docs.rs/hashbrown/0.16.1/hashbrown/struct.HashTable.html#method.find_bucket_index
+     pub fn next(&self, index: usize) -> Option<usize> {
+         // Start iteration from the beginning
+         if index == 0 {
+@@ -184,11 +200,11 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         }
+ 
+         let real = self.real_index.get() + 1;
+-        let num_buckets = self.table.num_buckets();
++        let num_slots = self.slots.len();
+ 
+-        if !self.table.is_empty() && real < num_buckets {
+-            for i in real..num_buckets {
+-                if let Some((_, v)) = self.table.get_bucket(i)
++        if !self.table.is_empty() && real < num_slots {
++            for i in real..num_slots {
++                if let Some((_, v)) = self.slots[i].as_ref()
+                     && v.enumerable
+                 {
+                     self.real_index.set(i);
+@@ -208,7 +224,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+             self.real_index.get()
+         };
+ 
+-        self.table.get_bucket(real_index)
++        self.slots.get(real_index)?.as_ref()
+     }
+ 
+     pub fn key_at(&self, index: usize) -> Option<&K> {
+@@ -220,9 +236,9 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+     }
+ 
+     pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
+-        let hash = self.hash_key(key);
+-
+-        if let Some((_, prop)) = self.table.find_mut(hash, |(k, _)| k == key) {
++        if let Some(i) = self.find(key)
++            && let Some((_, prop)) = &mut self.slots[i]
++        {
+             prop.enumerable = enumerable;
+         }
+     }
+@@ -233,6 +249,66 @@ mod tests {
+ 
+     use super::DynamicMap;
+ 
++    /// Hashes like an object key would if it were allocated at another address.
++    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
++    struct Addressed(u32, u64);
++
++    impl std::hash::Hash for Addressed {
++        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++            state.write_u64(self.1);
++        }
++    }
++
++    fn enumerate(map: &DynamicMap<Addressed, i32>) -> Vec<u32> {
++        let mut out = vec![];
++        let mut current = 0;
++        while let Some(next) = map.next(current) {
++            out.push(map.key_at(next).unwrap().0);
++            current = next;
++        }
++        out
++    }
++
++    #[test]
++    fn enumeration_order_does_not_depend_on_addresses() {
++        for salt in [0x1000u64, 0x7f3a_1230, 0x5555_0040_0980] {
++            let key = |id: u32| Addressed(id, salt.wrapping_mul(u64::from(id) * 2 + 1));
++            let mut map = DynamicMap::new();
++            for id in 0..40 {
++                map.insert(key(id), 0);
++            }
++            for id in (0..40).filter(|id| id % 3 != 0) {
++                assert!(map.remove(&key(id)).is_some());
++            }
++            map.insert(key(100), 0);
++            map.insert(key(3), 7);
++            let expected: Vec<u32> = (0..40).step_by(3).chain([100]).collect();
++            assert_eq!(enumerate(&map), expected);
++            assert_eq!(map.len(), expected.len());
++            assert_eq!(map.get(&key(3)).unwrap().value, 7);
++            assert!(!map.contains_key(&key(1)));
++        }
++    }
++
++    #[test]
++    fn removing_the_current_entry_keeps_enumerating_the_rest() {
++        let key = |id: u32| Addressed(id, u64::from(id));
++        let mut map = DynamicMap::new();
++        for id in 0..10 {
++            map.insert(key(id), 0);
++        }
++        let mut seen = vec![];
++        let mut current = 0;
++        while let Some(next) = map.next(current) {
++            let id = *map.key_at(next).unwrap();
++            seen.push(id.0);
++            map.remove(&id);
++            current = next;
++        }
++        assert_eq!(seen, (0..10).collect::<Vec<_>>());
++        assert!(map.is_empty());
++    }
++
+     #[test]
+     fn test_dynamic_map() {
+         let mut map: DynamicMap<&'static str, i32> = DynamicMap::new();
 diff --git a/core/src/avm2/globals/flash/utils.rs b/core/src/avm2/globals/flash/utils.rs
 index 2acc2972..e801f0b9 100644
 --- a/core/src/avm2/globals/flash/utils.rs
@@ -433,7 +725,7 @@ index 61b8ae19..c8014899 100644
              (aspect_ratio * cos * prev_scale_x + sin * prev_scale_y) / (aspect_ratio * cos + sin);
          let mut new_scale_y = aspect_ratio * (sin * target_scale_x + cos * target_scale_y)
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..d56cfe39 100644
+index 2ff44500..f35c3dce 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -394,6 +394,15 @@ pub struct Player {
@@ -548,7 +840,7 @@ index 2ff44500..d56cfe39 100644
      }
  
      pub fn time_til_next_timer(&self) -> Option<f64> {
-@@ -2265,6 +2288,46 @@ impl Player {
+@@ -2265,6 +2288,72 @@ impl Player {
  
      /// Runs the closure `f` with an `UpdateContext`.
      /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
@@ -557,6 +849,17 @@ index 2ff44500..d56cfe39 100644
 +    /// Two lockstep peers must agree on this value after every tick. It never touches the
 +    /// renderer, so peers may skip rendering frames or use different GPUs.
 +    pub fn sync_digest(&mut self) -> u64 {
++        self.sync_walk(None)
++    }
++
++    /// Everything `sync_digest` covers as text, one display object per line, to find what differs.
++    pub fn sync_dump(&mut self) -> String {
++        let mut text = String::new();
++        self.sync_walk(Some(&mut text));
++        text
++    }
++
++    fn sync_walk(&mut self, mut dump: Option<&mut String>) -> u64 {
 +        fn mix(hash: &mut u64, value: u64) {
 +            *hash = (*hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
 +            *hash ^= *hash >> 29;
@@ -567,6 +870,9 @@ index 2ff44500..d56cfe39 100644
 +        mix(&mut hash, self.frame_rate.to_bits());
 +        self.mutate_with_update_context(|context| {
 +            mix(&mut hash, u64::from(context.rng.state()));
++            if let Some(text) = &mut dump {
++                text.push_str(&format!("rng {:08x}\n", context.rng.state()));
++            }
 +            let mut pending: Vec<DisplayObject<'_>> = vec![context.stage.into()];
 +            while let Some(object) = pending.pop() {
 +                let matrix = object.base().matrix();
@@ -579,6 +885,18 @@ index 2ff44500..d56cfe39 100644
 +                }
 +                mix(&mut hash, matrix.tx.get() as u64);
 +                mix(&mut hash, matrix.ty.get() as u64);
++                if let Some(text) = &mut dump {
++                    text.push_str(&format!(
++                        "{} id={} depth={} visible={} frame={:?} {:?} parent={:?}\n",
++                        object.path(),
++                        object.id(),
++                        object.depth(),
++                        object.visible(),
++                        object.as_movie_clip().map(|clip| clip.current_frame()),
++                        matrix,
++                        object.parent().map(|parent| parent.id()),
++                    ));
++                }
 +                if let Some(clip) = object.as_movie_clip() {
 +                    mix(&mut hash, u64::from(clip.current_frame()));
 +                }
@@ -595,7 +913,7 @@ index 2ff44500..d56cfe39 100644
      pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
      where
          F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
-@@ -2336,6 +2399,7 @@ impl Player {
+@@ -2336,6 +2425,7 @@ impl Player {
                  avm2,
                  external_interface,
                  start_time: this.start_time,
@@ -603,7 +921,7 @@ index 2ff44500..d56cfe39 100644
                  update_start: Instant::now(),
                  max_execution_duration: this.max_execution_duration,
                  focus_tracker: stage.focus_tracker(),
-@@ -2422,7 +2486,9 @@ impl Player {
+@@ -2422,7 +2512,9 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -614,7 +932,7 @@ index 2ff44500..d56cfe39 100644
  
          rval
      }
-@@ -3097,6 +3163,9 @@ impl PlayerBuilder {
+@@ -3097,6 +3189,9 @@ impl PlayerBuilder {
                  frame_accumulator: FloatDuration::ZERO,
                  recent_run_frame_timings: VecDeque::with_capacity(10),
                  start_time: Instant::now(),

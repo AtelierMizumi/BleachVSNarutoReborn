@@ -1,12 +1,14 @@
 //! Replays an input script against `game.swf` and prints a state digest every 60 ticks.
 //!
-//! `sync_probe <game.swf> <script> [--ticks N] [--lag] [--flip TICK] [--shots DIR]`
+//! `sync_probe <game.swf> <script> [--ticks N] [--lag] [--flip TICK] [--shots DIR] [--every N]
+//! [--dump TICK,FILE]`
 //!
 //! Two runs of the same script must print identical digests on any machine. `--lag` stalls and
 //! skips rendering at random to imitate a slow peer; `--flip` changes P2's input for 40 ticks and
 //! must make the digests diverge, proving that the comparison can fail.
 //!
-//! Script lines: `<from> <to> <p1 keys> <p2 keys>` (keys from `WSADJKLUIO`, `-` for none),
+//! Script lines: `<from> <to> <p1 keys> <p2 keys>` (keys from `WSADJKLUIO`, `E`
+//! start, `X` back, `-` for none), `seed <n>`,
 //! `random <from>` for pseudo-random play from that tick, `shot <tick>...` for screenshots.
 
 use std::io::Write;
@@ -35,6 +37,8 @@ fn mask(keys: &str) -> Mask {
             'U' => Mask::SKILL,
             'I' => Mask::ULTIMATE,
             'O' => Mask::ASSIST,
+            'E' => Mask::START,
+            'X' => Mask::BACK,
             _ => continue,
         };
         mask.set(bit, true);
@@ -69,6 +73,7 @@ struct Script {
     holds: Vec<(u32, u32, Mask, Mask)>,
     random_from: Option<u32>,
     shots: Vec<u32>,
+    seed: Option<u64>,
 }
 
 impl Script {
@@ -80,6 +85,7 @@ impl Script {
             let num = |i: usize| words[i].parse::<u32>().expect("tick number");
             match words.first() {
                 None | Some(&"#") => {}
+                Some(&"seed") => script.seed = Some(words[1].parse().expect("seed")),
                 Some(&"shot") => script.shots.extend((1..words.len()).map(num)),
                 Some(&"random") => script.random_from = Some(num(1)),
                 Some(_) => script.holds.push((num(0), num(1), mask(words[2]), mask(words[3]))),
@@ -132,6 +138,11 @@ fn main() {
     let flip: Option<u32> = option("--flip").map(|t| t.parse().unwrap());
     let shots: Option<PathBuf> = option("--shots").map(PathBuf::from);
     let lag = option("--lag").is_some();
+    let dump = option("--dump").map(|t| {
+        let (tick, file) = t.split_once(',').expect("--dump TICK,FILE");
+        (tick.parse::<u32>().unwrap(), PathBuf::from(file))
+    });
+    let every: u32 = option("--every").map_or(60, |t| t.parse().unwrap());
 
     let instance =
         create_wgpu_instance(wgpu::Backends::all(), wgpu::BackendOptions::default(), None);
@@ -149,7 +160,7 @@ fn main() {
     let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
     let mut runtime = RuffleRuntime::new_wgpu(descriptors, 800, 600, None)
     .unwrap();
-    runtime.load_swf(&swf, RuntimeMode::Online { rng_seed: 42 }).unwrap();
+    runtime.load_swf(&swf, RuntimeMode::Online { rng_seed: script.seed.unwrap_or(42) }).unwrap();
 
     let mut timings = Vec::new();
     let mut last_fps = 0.0;
@@ -169,11 +180,6 @@ fn main() {
         }
         timings.push(start.elapsed().as_secs_f64() * 1000.0);
         if tick % 1200 == 0 {
-            if std::env::var("BVN_ORPHANS").is_ok() {
-                let v = runtime.player().unwrap().lock().unwrap().debug_orphans();
-                eprintln!("orphan kinds {} total {}", v.len(), v.iter().filter(|x| !x.0.starts_with("NODES")).map(|x| x.1).sum::<usize>());
-                for (k, n) in v.iter().take(120) { eprintln!("   {n:6} {k}"); }
-            }
             let mut recent = timings[timings.len() - 1200..].to_vec();
             recent.sort_by(f64::total_cmp);
             eprintln!("tick {tick}: p50 {:.2} p98 {:.2} max {:.2} ms", recent[600], recent[1176], recent[1199]);
@@ -183,7 +189,11 @@ fn main() {
             eprintln!("tick {tick}: game switched to {fps} fps");
             last_fps = fps;
         }
-        if tick % 60 == 0 {
+        if dump.as_ref().is_some_and(|(at, _)| *at == tick) {
+            let text = runtime.player().unwrap().lock().unwrap().sync_dump();
+            std::fs::write(&dump.as_ref().unwrap().1, text).unwrap();
+        }
+        if tick % every == 0 {
             println!("{tick} {:016x}", runtime.state_digest());
         }
         if let Some(dir) = &shots
