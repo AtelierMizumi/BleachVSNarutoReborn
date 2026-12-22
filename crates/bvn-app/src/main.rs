@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use bvn_app::app::{InputState, OnlineController};
 use bvn_app::assets::{discover_swf, offline_storage_dir};
-use bvn_app::config::AppConfig;
+use bvn_app::config::{AppConfig, HudMode};
 use bvn_app::overlay::{OverlayAction, draw_overlay};
 use bvn_protocol::BvnInputMask;
 use bvn_runtime::{AudioTap, GameRuntime, LogicalKey, RuffleRuntime, TeeCpalAudioBackend};
@@ -154,14 +154,19 @@ impl AppRunner {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("no supported wgpu alpha modes"))?;
 
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: vec![],
         };
@@ -208,10 +213,11 @@ impl AppRunner {
         let audio_tap: AudioTap = Arc::new(Mutex::new(None));
         let audio_tap_factory = Arc::clone(&audio_tap);
 
+        let (stage_w, stage_h) = self.config.stream_resolution.dimensions();
         let runtime = RuffleRuntime::new_wgpu(
             Arc::clone(&descriptors),
-            STAGE_W,
-            STAGE_H,
+            stage_w,
+            stage_h,
             offline_storage_dir(),
             move || match TeeCpalAudioBackend::new(Arc::clone(&audio_tap_factory)) {
                 Ok(audio) => Box::new(audio) as Box<dyn AudioBackend>,
@@ -317,10 +323,12 @@ impl AppRunner {
 
     fn render(&mut self) {
         let r0 = Instant::now();
+        let now_ms = r0.duration_since(self.start_instant).as_millis() as u64;
         let Some(ctrl) = &mut self.controller else {
             return;
         };
 
+        ctrl.poll_media_queues(now_ms);
         let is_guest = ctrl.is_guest_viewing();
         let mut swf_render_ms = 0.0;
         let mut swf_rendered = false;
@@ -434,8 +442,9 @@ impl AppRunner {
                 }
             }
             if has_swf {
+                let (sw, sh) = ctrl.runtime().stage_size();
                 gpu.local_texture_id
-                    .map(|id| (id, STAGE_W as f32, STAGE_H as f32))
+                    .map(|id| (id, sw as f32, sh as f32))
             } else {
                 None
             }
@@ -587,7 +596,10 @@ impl AppRunner {
         }
 
         for action in pending_actions {
-            let rebind_updated = matches!(action, OverlayAction::UpdateP1Binding(_, _));
+            let rebind_updated = matches!(
+                action,
+                OverlayAction::UpdateP1Binding(_, _) | OverlayAction::ResetP1Bindings
+            );
             ctrl.handle_action(action);
             if rebind_updated {
                 let p1 = ctrl.config().p1_bindings.clone();
@@ -725,8 +737,22 @@ impl ApplicationHandler for AppRunner {
                     }
                     if pressed && code == KeyCode::F2 {
                         if let Some(ctrl) = &mut self.controller {
-                            let show = !ctrl.state().show_hud;
-                            ctrl.state_mut().show_hud = show;
+                            let next_mode = if ctrl.state().hud_mode == HudMode::Off {
+                                HudMode::Compact
+                            } else {
+                                HudMode::Off
+                            };
+                            ctrl.handle_action(OverlayAction::SetHudMode(next_mode));
+                        }
+                        return;
+                    }
+                    if pressed && code == KeyCode::F3 {
+                        if let Some(ctrl) = &mut self.controller {
+                            let next_mode = match ctrl.state().hud_mode {
+                                HudMode::Compact => HudMode::Detailed,
+                                HudMode::Detailed | HudMode::Off => HudMode::Compact,
+                            };
+                            ctrl.handle_action(OverlayAction::SetHudMode(next_mode));
                         }
                         return;
                     }
@@ -743,6 +769,13 @@ impl ApplicationHandler for AppRunner {
                             return;
                         }
                         self.input.handle_key_event(logical, pressed);
+                        // Dispatch Guest input immediately on key edge instead of waiting up to 16.7ms.
+                        if let Some(ctrl) = &mut self.controller
+                            && ctrl.is_guest_viewing()
+                            && !ctrl.state().menu_open
+                        {
+                            ctrl.flush_guest_input_immediate(self.input.local_p1_mask());
+                        }
                     }
                 }
             }
@@ -755,8 +788,9 @@ impl ApplicationHandler for AppRunner {
                     && !ctrl.state().menu_open
                     && !ctrl.is_guest_viewing()
                 {
-                    let sx = ((logical_pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
-                    let sy = ((logical_pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
+                    let (sw, sh) = ctrl.runtime().stage_size();
+                    let sx = ((logical_pos.x - rect.min.x) / rect.width()) * sw as f32;
+                    let sy = ((logical_pos.y - rect.min.y) / rect.height()) * sh as f32;
                     self.pending_mouse_pos = Some((sx as f64, sy as f64));
                 }
             }
@@ -777,8 +811,9 @@ impl ApplicationHandler for AppRunner {
                             && !ctrl.state().menu_open
                             && !ctrl.is_guest_viewing()
                         {
-                            let sx = ((pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
-                            let sy = ((pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
+                            let (sw, sh) = ctrl.runtime().stage_size();
+                            let sx = ((pos.x - rect.min.x) / rect.width()) * sw as f32;
+                            let sy = ((pos.y - rect.min.y) / rect.height()) * sh as f32;
                             ctrl.runtime_mut().send_mouse_button(
                                 sx as f64,
                                 sy as f64,

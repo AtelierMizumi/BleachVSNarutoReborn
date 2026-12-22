@@ -41,4 +41,5 @@ pub trait GameRuntime {
     fn release_all_inputs(&mut self);
     fn enable_frame_capture(&self, _tx: Option<FrameCaptureSender>) {}
     fn set_quality(&mut self, _quality: RenderQuality) {}
+    fn set_viewport_size(&mut self, _width: u32, _height: u32) {}
 }

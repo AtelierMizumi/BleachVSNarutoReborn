@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bvn_protocol::BvnInputMask;
@@ -34,7 +34,7 @@ use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
-use ruffle_render_wgpu::utils::{BufferDimensions, capture_image};
+use ruffle_render_wgpu::utils::BufferDimensions;
 use ruffle_render_wgpu::wgpu;
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +89,61 @@ impl RenderTargetFrame for SharedTextureFrame {
     }
 }
 
+const READBACK_SLOTS: usize = 2;
+const SLOT_IDLE: u8 = 0;
+const SLOT_IN_FLIGHT: u8 = 1;
+const SLOT_READY: u8 = 2;
+const SLOT_FAILED: u8 = 3;
+
+#[derive(Debug)]
+struct AsyncReadbackSlot {
+    buffer: wgpu::Buffer,
+    dims: BufferDimensions,
+    width: u16,
+    height: u16,
+    state: Arc<AtomicU8>,
+}
+
+#[derive(Debug)]
+struct AsyncReadbackRing {
+    slots: Vec<AsyncReadbackSlot>,
+    next_slot: usize,
+    width: u32,
+    height: u32,
+}
+
+impl AsyncReadbackRing {
+    fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+        let dims = BufferDimensions::new(width as usize, height as usize, format);
+        let mut slots = Vec::with_capacity(READBACK_SLOTS);
+        for i in 0..READBACK_SLOTS {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "bvn-stream-readback-0"
+                } else {
+                    "bvn-stream-readback-1"
+                }),
+                size: dims.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            slots.push(AsyncReadbackSlot {
+                buffer,
+                dims: BufferDimensions::new(width as usize, height as usize, format),
+                width: width as u16,
+                height: height as u16,
+                state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+            });
+        }
+        Self {
+            slots,
+            next_slot: 0,
+            width,
+            height,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SharedTextureTarget {
     texture: wgpu::Texture,
@@ -96,7 +151,7 @@ struct SharedTextureTarget {
     format: wgpu::TextureFormat,
     shared: SharedTexture,
     capture_tx: SharedCaptureSlot,
-    readback: Mutex<Option<(wgpu::Buffer, BufferDimensions)>>,
+    readback: Mutex<Option<AsyncReadbackRing>>,
 }
 
 impl SharedTextureTarget {
@@ -206,48 +261,81 @@ impl RenderTarget for SharedTextureTarget {
         if let Ok(mut rb_guard) = self.readback.lock() {
             let needs_alloc = rb_guard
                 .as_ref()
-                .is_none_or(|(_, d)| d.width != w as usize || d.height != h as usize);
+                .is_none_or(|ring| ring.width != w || ring.height != h);
             if needs_alloc {
-                let dims = BufferDimensions::new(w as usize, h as usize, self.format);
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("bvn-stream-readback"),
-                    size: dims.size(),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                *rb_guard = Some((buffer, dims));
+                *rb_guard = Some(AsyncReadbackRing::new(device, w, h, self.format));
             }
-            if let Some((buffer, dims)) = rb_guard.as_ref() {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("bvn-stream-copy"),
-                });
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(dims.padded_bytes_per_row),
-                            rows_per_image: None,
-                        },
-                    },
-                    self.size,
-                );
-                let index = queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())));
-                let rgba = capture_image(device, buffer, dims, Some(index.clone()), |mapped, _| {
-                    let mut bytes = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
-                    for chunk in mapped.chunks(dims.padded_bytes_per_row as usize) {
-                        bytes.extend_from_slice(&chunk[..dims.unpadded_bytes_per_row]);
+            if let Some(ring) = rb_guard.as_mut() {
+                // Advance completed async map callbacks without blocking the main thread.
+                let _ = device.poll(wgpu::PollType::Poll);
+
+                // Harvest any finished readback slot first so the encoder receives the freshest copy.
+                for slot in &ring.slots {
+                    let st = slot.state.load(Ordering::Acquire);
+                    if st == SLOT_READY {
+                        if let Ok(mapped) = slot.buffer.slice(..).get_mapped_range() {
+                            let row_len = slot.dims.unpadded_bytes_per_row;
+                            let stride = slot.dims.padded_bytes_per_row as usize;
+                            let mut rgba = Vec::with_capacity(slot.dims.height * row_len);
+                            for chunk in mapped.chunks(stride) {
+                                rgba.extend_from_slice(&chunk[..row_len]);
+                            }
+                            drop(mapped);
+                            slot.buffer.unmap();
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                            let _ = tx.try_send((rgba, slot.width, slot.height));
+                        } else {
+                            slot.buffer.unmap();
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                        }
+                    } else if st == SLOT_FAILED {
+                        slot.state.store(SLOT_IDLE, Ordering::Release);
                     }
-                    bytes
-                });
-                let _ = tx.try_send((rgba, w as u16, h as u16));
-                return index;
+                }
+
+                // Queue the current frame into an idle readback slot; skip if both are still in flight.
+                let slot_count = ring.slots.len();
+                let mut chosen = None;
+                for offset in 0..slot_count {
+                    let idx = (ring.next_slot + offset) % slot_count;
+                    if ring.slots[idx].state.load(Ordering::Acquire) == SLOT_IDLE {
+                        chosen = Some(idx);
+                        break;
+                    }
+                }
+
+                if let Some(idx) = chosen {
+                    let slot = &ring.slots[idx];
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bvn-stream-copy"),
+                    });
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &slot.buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(slot.dims.padded_bytes_per_row),
+                                rows_per_image: None,
+                            },
+                        },
+                        self.size,
+                    );
+                    let index = queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())));
+                    slot.state.store(SLOT_IN_FLIGHT, Ordering::Release);
+                    let flag = Arc::clone(&slot.state);
+                    slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                        let next = if res.is_ok() { SLOT_READY } else { SLOT_FAILED };
+                        flag.store(next, Ordering::Release);
+                    });
+                    ring.next_slot = (idx + 1) % slot_count;
+                    return index;
+                }
             }
         }
 
@@ -610,6 +698,10 @@ impl RuffleRuntime {
         }
     }
 
+    pub fn stage_size(&self) -> (u32, u32) {
+        (self.viewport_w, self.viewport_h)
+    }
+
     /// Renders a Ruffle frame only on initial display or when Flash invalidated the stage
     /// (`player.needs_render()`). Returns `true` if a new frame was rendered.
     pub fn render_frame(&mut self) -> bool {
@@ -861,6 +953,10 @@ impl GameRuntime for RuffleRuntime {
 
     fn set_quality(&mut self, quality: RenderQuality) {
         RuffleRuntime::set_quality(self, quality);
+    }
+
+    fn set_viewport_size(&mut self, width: u32, height: u32) {
+        RuffleRuntime::set_viewport_size(self, width, height);
     }
 }
 

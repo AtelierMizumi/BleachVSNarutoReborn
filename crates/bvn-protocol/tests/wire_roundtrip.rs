@@ -1,6 +1,6 @@
 use bvn_protocol::{
-    AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, InputDatagram,
-    VideoFramePacket, WireError,
+    AudioChunkPacket, BvnInputMask, ControlMessage, GUEST_INPUT_HISTORY_LEN, GuestInputDatagram,
+    InputDatagram, PROTOCOL_VERSION, VideoFramePacket, WireError,
 };
 
 #[test]
@@ -105,12 +105,38 @@ fn input_datagram_roundtrip_and_corrupt_bytes() {
 
 #[test]
 fn host_stream_packets_roundtrip() {
-    let guest_in = GuestInputDatagram {
-        seq: 123,
-        mask: BvnInputMask::ATTACK.bits() | BvnInputMask::RIGHT.bits(),
-    };
+    assert_eq!(PROTOCOL_VERSION, 2);
+    let guest_in = GuestInputDatagram::new(
+        123,
+        BvnInputMask::ATTACK.bits() | BvnInputMask::RIGHT.bits(),
+        [BvnInputMask::RIGHT.bits(), BvnInputMask::JUMP.bits(), 0, 0],
+    );
     let dec_in = GuestInputDatagram::decode(&guest_in.encode().unwrap()).unwrap();
     assert_eq!(dec_in, guest_in);
+    assert_eq!(GUEST_INPUT_HISTORY_LEN, 4);
+
+    // Gap of 3 frames (prev=10, curr=13 -> missed 12, 11): recovers transient action presses
+    // from history without injecting stale movement directions.
+    let gap_pkt = GuestInputDatagram::new(
+        13,
+        0,
+        [
+            BvnInputMask::ATTACK.bits() | BvnInputMask::LEFT.bits(),
+            BvnInputMask::SKILL.bits(),
+            BvnInputMask::ULTIMATE.bits(), // outside gap of 2 missed packets (seq 12, 11)
+            0,
+        ],
+    );
+    let recovered = gap_pkt.missed_action_bits_since(10);
+    assert!(recovered.contains(BvnInputMask::ATTACK));
+    assert!(recovered.contains(BvnInputMask::SKILL));
+    assert!(!recovered.contains(BvnInputMask::LEFT));
+    assert!(!recovered.contains(BvnInputMask::ULTIMATE));
+    // Sequential packet has zero gap recovery.
+    assert_eq!(gap_pkt.missed_action_bits_since(12), BvnInputMask::empty());
+    // Out-of-order/stale packet recovers nothing.
+    assert_eq!(gap_pkt.missed_action_bits_since(13), BvnInputMask::empty());
+    assert_eq!(gap_pkt.missed_action_bits_since(20), BvnInputMask::empty());
 
     let video = VideoFramePacket {
         seq: 45,

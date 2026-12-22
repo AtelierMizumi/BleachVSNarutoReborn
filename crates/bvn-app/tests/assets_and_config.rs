@@ -1,6 +1,8 @@
 use bvn_app::app::InputState;
 use bvn_app::assets;
-use bvn_app::config::AppConfig;
+use bvn_app::config::{AppConfig, HudMode, StreamPreset, StreamResolution};
+use bvn_app::overlay::{StreamHealth, StreamStats};
+use bvn_net::{NetworkTelemetry, PathKind};
 use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
 use bvn_runtime::{KeyBindingSet, LogicalKey, RenderQuality};
 use tempfile::tempdir;
@@ -144,4 +146,195 @@ fn focus_loss_flushes_active_keys() {
     assert!(state.held_keys().is_empty());
     assert_eq!(released.len(), 2);
     assert!(released.iter().all(|k| !k.pressed));
+}
+
+#[test]
+fn app_config_stream_settings_roundtrip_and_legacy_defaults() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    std::fs::write(&cfg_path, "input_delay = 2\nshow_hud = true\n").unwrap();
+    let legacy = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(legacy.stream_resolution, StreamResolution::Standard);
+    assert_eq!(legacy.stream_fps, 30);
+    assert_eq!(legacy.jpeg_quality, 75);
+    assert!(legacy.auto_adaptive_quality);
+    assert_eq!(legacy.hud_mode, HudMode::Compact);
+    assert_eq!(legacy.active_preset(), StreamPreset::LowLatency);
+
+    let cfg = AppConfig {
+        stream_resolution: StreamResolution::FullHd,
+        stream_fps: 30,
+        jpeg_quality: 98,
+        auto_adaptive_quality: false,
+        hud_mode: HudMode::Detailed,
+        ..Default::default()
+    };
+    cfg.save_to(&cfg_path).unwrap();
+    let reloaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(reloaded.stream_resolution, StreamResolution::FullHd);
+    assert_eq!(reloaded.stream_fps, 30);
+    assert_eq!(reloaded.jpeg_quality, 98);
+    assert!(!reloaded.auto_adaptive_quality);
+    assert_eq!(reloaded.hud_mode, HudMode::Detailed);
+    assert_eq!(reloaded.active_preset(), StreamPreset::Custom);
+
+    std::fs::write(
+        &cfg_path,
+        "jpeg_quality = 120\nstream_fps = 45\n",
+    )
+    .unwrap();
+    let clamped_high = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(clamped_high.jpeg_quality, 98);
+    assert_eq!(clamped_high.stream_fps, 60);
+
+    std::fs::write(&cfg_path, "stream_fps = 20\n").unwrap();
+    let clamped_low = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(clamped_low.stream_fps, 30);
+}
+
+#[test]
+fn stream_health_rating_responds_to_rtt_jitter_loss_and_stall() {
+    let active_stream = StreamStats {
+        stream_fps: 30.0,
+        frames_total: 10,
+        ..Default::default()
+    };
+
+    let excellent_net = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 20,
+        jitter_ms: 2,
+        loss_permille: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&excellent_net, &active_stream, true),
+        StreamHealth::Excellent
+    );
+
+    let good_direct = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 65,
+        jitter_ms: 5,
+        loss_permille: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&good_direct, &active_stream, true),
+        StreamHealth::Good
+    );
+
+    let good_relayed = NetworkTelemetry {
+        path_kind: PathKind::Relayed,
+        rtt_ms: 40,
+        jitter_ms: 4,
+        loss_permille: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&good_relayed, &active_stream, true),
+        StreamHealth::Good
+    );
+
+    let fair_net = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 120,
+        jitter_ms: 5,
+        loss_permille: 0,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&fair_net, &active_stream, true),
+        StreamHealth::Fair
+    );
+
+    let poor_rtt = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 200,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&poor_rtt, &active_stream, true),
+        StreamHealth::Poor
+    );
+
+    let poor_loss = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 20,
+        loss_permille: 50,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&poor_loss, &active_stream, true),
+        StreamHealth::Poor
+    );
+
+    let stalled_stream = StreamStats {
+        frames_total: 10,
+        stall_ms: 1500,
+        ..Default::default()
+    };
+    assert_eq!(
+        StreamHealth::evaluate(&excellent_net, &stalled_stream, true),
+        StreamHealth::Poor
+    );
+}
+
+#[test]
+fn stream_presets_and_adaptive_quality_controller() {
+    use bvn_app::app::AdaptiveQualityController;
+
+    let mut cfg = AppConfig::default();
+    cfg.apply_preset(StreamPreset::CrispLan);
+    assert_eq!(cfg.stream_resolution, StreamResolution::Hd);
+    assert_eq!(cfg.stream_fps, 60);
+    assert_eq!(cfg.jpeg_quality, 90);
+    assert_eq!(cfg.active_preset(), StreamPreset::CrispLan);
+
+    cfg.apply_preset(StreamPreset::Balanced);
+    assert_eq!(cfg.stream_resolution, StreamResolution::Standard);
+    assert_eq!(cfg.stream_fps, 60);
+    assert_eq!(cfg.jpeg_quality, 82);
+    assert_eq!(cfg.active_preset(), StreamPreset::Balanced);
+
+    cfg.apply_preset(StreamPreset::LowLatency);
+    assert_eq!(cfg.stream_resolution, StreamResolution::Standard);
+    assert_eq!(cfg.stream_fps, 30);
+    assert_eq!(cfg.jpeg_quality, 75);
+    assert_eq!(cfg.active_preset(), StreamPreset::LowLatency);
+
+    let mut adaptive = AdaptiveQualityController::new(82);
+    let congested = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 135,
+        loss_permille: 25,
+        ..Default::default()
+    };
+    let q1 = adaptive.update(82, true, &congested, 2, 1000);
+    assert_eq!(q1, 74);
+    // Cooldown prevents thrashing on consecutive ticks.
+    assert_eq!(adaptive.update(82, true, &congested, 2, 1200), 74);
+    // Floors cleanly at 52%.
+    let mut now = 2500u64;
+    for _ in 0..8 {
+        adaptive.update(82, true, &congested, 3, now);
+        now += 1100;
+    }
+    assert_eq!(adaptive.effective_quality(), 52);
+
+    // Recovers slowly after 3s of clean link.
+    let healthy = NetworkTelemetry {
+        path_kind: PathKind::Direct,
+        rtt_ms: 20,
+        loss_permille: 0,
+        ..Default::default()
+    };
+    let q_rec = adaptive.update(82, true, &healthy, 0, now + 100);
+    assert_eq!(q_rec, 52);
+    let q_up = adaptive.update(82, true, &healthy, 0, now + 3200);
+    assert_eq!(q_up, 56);
+
+    // Disabled adaptive mode returns user base quality immediately.
+    assert_eq!(adaptive.update(82, false, &congested, 5, now + 4000), 82);
 }

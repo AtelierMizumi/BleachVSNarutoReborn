@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use bvn_protocol::BvnInputMask;
 use bvn_runtime::ruffle_backend::RuffleRuntime;
-use bvn_runtime::stream_codec::{decode_jpeg_rgba, encode_rgba_jpeg};
+use bvn_runtime::stream_codec::{
+    chroma_label_for_quality, decode_jpeg_rgba, encode_rgba_jpeg, encode_rgba_jpeg_into,
+};
 use bvn_runtime::{GameRuntime, RenderQuality, RuntimeMode};
 
 #[test]
@@ -111,4 +113,66 @@ fn render_frame_gates_on_needs_render_and_quality_updates() {
         rt.player().unwrap().lock().unwrap().quality(),
         ruffle_render::quality::StageQuality::Medium
     );
+}
+
+#[test]
+fn jpeg_chroma_tiers_roundtrip_and_high_quality_preserves_edges() {
+    assert_eq!(chroma_label_for_quality(95), "4:4:4");
+    assert_eq!(chroma_label_for_quality(90), "4:4:4");
+    assert_eq!(chroma_label_for_quality(82), "4:2:2");
+    assert_eq!(chroma_label_for_quality(75), "4:2:2");
+    assert_eq!(chroma_label_for_quality(65), "4:2:0");
+
+    let (w, h) = (64u16, 64u16);
+    let mut rgba = vec![0u8; w as usize * h as usize * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 4;
+            if x % 2 == 0 {
+                rgba[idx] = 255;
+            } else {
+                rgba[idx + 2] = 255;
+            }
+            rgba[idx + 3] = 255;
+        }
+    }
+
+    let j95 = encode_rgba_jpeg(&rgba, w, h, 95).unwrap();
+    let j82 = encode_rgba_jpeg(&rgba, w, h, 82).unwrap();
+    let j65 = encode_rgba_jpeg(&rgba, w, h, 65).unwrap();
+
+    let mean_err = |jpeg: &[u8]| -> f64 {
+        let (dec, dw, dh) = decode_jpeg_rgba(jpeg).unwrap();
+        assert_eq!((dw, dh), (w, h));
+        dec.as_chunks::<4>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks::<4>().0.iter())
+            .map(|(a, b)| {
+                (a[0] as f64 - b[0] as f64).abs()
+                    + (a[1] as f64 - b[1] as f64).abs()
+                    + (a[2] as f64 - b[2] as f64).abs()
+            })
+            .sum::<f64>()
+            / (w as f64 * h as f64)
+    };
+
+    let err95 = mean_err(&j95);
+    let _err82 = mean_err(&j82);
+    let err65 = mean_err(&j65);
+    assert!(
+        err95 < err65,
+        "4:4:4 quality 95 error ({err95:.2}) should be strictly smaller than 4:2:0 quality 65 ({err65:.2})"
+    );
+}
+
+#[test]
+fn encode_rgba_jpeg_into_reuses_buffer_and_matches_allocating_encoder() {
+    let (w, h) = (32u16, 32u16);
+    let rgba = vec![120u8; w as usize * h as usize * 4];
+    let expected = encode_rgba_jpeg(&rgba, w, h, 75).unwrap();
+    let mut reused = Vec::with_capacity(4096);
+    reused.extend_from_slice(b"stale-prefix");
+    encode_rgba_jpeg_into(&rgba, w, h, 75, &mut reused).unwrap();
+    assert_eq!(reused, expected);
 }

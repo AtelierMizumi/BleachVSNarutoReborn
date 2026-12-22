@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Protocol version spoken over the `bvn-reborn/1` control stream.
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 /// Default lockstep input delay in frames (3 frames = 50 ms at 60 Hz).
 pub const DEFAULT_INPUT_DELAY: u8 = 3;
 /// Minimum allowed lockstep input delay in frames.
@@ -13,6 +13,8 @@ pub const MAX_INPUT_DELAY: u8 = 8;
 pub const TICK_RATE_HZ: u8 = 60;
 /// Number of consecutive frames carried per `InputDatagram`.
 pub const INPUT_HISTORY_LEN: usize = 4;
+/// Number of prior masks carried per `GuestInputDatagram` for packet-loss recovery.
+pub const GUEST_INPUT_HISTORY_LEN: usize = 4;
 /// Stall threshold in milliseconds before declaring opponent timed out.
 pub const STALL_TIMEOUT_MS: u64 = 5000;
 /// Frame interval between runtime state checksum checks (1 Hz at 60 FPS).
@@ -150,14 +152,46 @@ impl InputDatagram {
     }
 }
 
-/// 60 Hz Guest input packet sent over unreliable QUIC datagram to Host.
+/// 60 Hz / edge-driven Guest input packet sent over unreliable QUIC datagram to Host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuestInputDatagram {
     pub seq: u32,
     pub mask: u16,
+    /// Previous input masks `[seq - 1, seq - 2, seq - 3, seq - 4]` for loss recovery.
+    pub history: [u16; GUEST_INPUT_HISTORY_LEN],
 }
 
 impl GuestInputDatagram {
+    /// Mask of non-directional action buttons safe to pulse when recovering a dropped packet.
+    const RECOVERABLE_ACTION_BITS: u16 = BvnInputMask::ATTACK.bits()
+        | BvnInputMask::JUMP.bits()
+        | BvnInputMask::DASH.bits()
+        | BvnInputMask::SKILL.bits()
+        | BvnInputMask::ULTIMATE.bits()
+        | BvnInputMask::ASSIST.bits()
+        | BvnInputMask::START.bits()
+        | BvnInputMask::BACK.bits();
+
+    pub const fn new(seq: u32, mask: u16, history: [u16; GUEST_INPUT_HISTORY_LEN]) -> Self {
+        Self { seq, mask, history }
+    }
+
+    /// Returns any transient action button bits pressed in packets dropped strictly
+    /// between `prev_seq` and `self.seq`, so quick taps survive isolated UDP loss
+    /// without injecting stale movement directions.
+    pub fn missed_action_bits_since(&self, prev_seq: u32) -> BvnInputMask {
+        let diff = self.seq.wrapping_sub(prev_seq);
+        if diff <= 1 || diff >= 0x8000_0000 {
+            return BvnInputMask::empty();
+        }
+        let missed = (diff - 1).min(GUEST_INPUT_HISTORY_LEN as u32) as usize;
+        let mut union_bits = 0u16;
+        for &hist in self.history.iter().take(missed) {
+            union_bits |= hist;
+        }
+        BvnInputMask::from_bits_truncate(union_bits & Self::RECOVERABLE_ACTION_BITS)
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, WireError> {
         Ok(postcard::to_allocvec(self)?)
     }

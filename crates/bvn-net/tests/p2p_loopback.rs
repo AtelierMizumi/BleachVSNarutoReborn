@@ -287,10 +287,11 @@ async fn host_stream_video_audio_and_guest_input_over_iroh() {
 
     for seq in 0..10u32 {
         client
-            .try_send(NetCommand::SendGuestInput(GuestInputDatagram {
+            .try_send(NetCommand::SendGuestInput(GuestInputDatagram::new(
                 seq,
-                mask: BvnInputMask::ATTACK.bits(),
-            }))
+                BvnInputMask::ATTACK.bits(),
+                [0; 4],
+            )))
             .unwrap();
     }
 
@@ -364,4 +365,18 @@ async fn dropping_unbound_host_closes_endpoint_cleanly() {
     let host = P2pHost::bind().await.expect("bind host");
     drop(host);
     tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+#[test]
+fn telemetry_helpers_compute_loss_permille_and_ewma_jitter() {
+    assert_eq!(bvn_net::compute_loss_permille(0, 100), 0);
+    assert_eq!(bvn_net::compute_loss_permille(5, 95), 50);
+    assert_eq!(bvn_net::compute_loss_permille(0, 0), 0);
+    assert_eq!(bvn_net::compute_loss_permille(100, 0), 1000);
+
+    assert_eq!(bvn_net::update_jitter_ewma(0.0, None, 20), 0.0);
+    let j1 = bvn_net::update_jitter_ewma(0.0, Some(20), 40);
+    assert!((j1 - 5.0).abs() < 1e-4, "expected 5.0, got {j1}");
+    let j2 = bvn_net::update_jitter_ewma(j1, Some(40), 40);
+    assert!(j2 < j1, "steady RTT should decay jitter ({j2} < {j1})");
 }

@@ -190,9 +190,15 @@ impl AudioBackend for TeeCpalAudioBackend {
 }
 
 /// Guest-side low-latency `cpal` jitter-buffered PCM player for streamed audio.
+struct RemoteAudioState {
+    queue: VecDeque<f32>,
+    scratch: Vec<f32>,
+    last_seq: Option<u32>,
+}
+
 pub struct RemoteAudioPlayer {
     _stream: cpal::Stream,
-    buffer: Arc<Mutex<VecDeque<f32>>>,
+    state: Arc<Mutex<RemoteAudioState>>,
     device_sample_rate: u32,
     device_channels: usize,
     max_buffer_samples: usize,
@@ -218,17 +224,21 @@ impl RemoteAudioPlayer {
             channels = device_channels,
             "remote audio player initialized"
         );
-        // Cap jitter buffer at ~140 ms to keep game audio tight.
-        let max_buffer_samples = (device_sample_rate as usize / 7).max(1024) * device_channels;
-        let buffer = Arc::new(Mutex::new(VecDeque::with_capacity(max_buffer_samples)));
-        let buf_cb = Arc::clone(&buffer);
+        // Cap jitter buffer at ~75 ms to keep game SFX tight under WAN jitter.
+        let max_buffer_samples = ((device_sample_rate as usize * 3) / 40).max(1024) * device_channels;
+        let state = Arc::new(Mutex::new(RemoteAudioState {
+            queue: VecDeque::with_capacity(max_buffer_samples),
+            scratch: Vec::with_capacity(2048),
+            last_seq: None,
+        }));
+        let state_cb = Arc::clone(&state);
         let err_fn = |err| tracing::warn!("remote audio error: {err}");
 
         let stream = match sample_format {
             SampleFormat::F32 => device.build_output_stream(
                 &config,
                 move |out: &mut [f32], _| {
-                    fill_from_queue(&buf_cb, out, |s| s);
+                    fill_from_queue(&state_cb, out, |s| s);
                 },
                 err_fn,
                 None,
@@ -236,7 +246,7 @@ impl RemoteAudioPlayer {
             SampleFormat::I16 => device.build_output_stream(
                 &config,
                 move |out: &mut [i16], _| {
-                    fill_from_queue(&buf_cb, out, |s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
+                    fill_from_queue(&state_cb, out, |s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16);
                 },
                 err_fn,
                 None,
@@ -244,7 +254,7 @@ impl RemoteAudioPlayer {
             SampleFormat::U16 => device.build_output_stream(
                 &config,
                 move |out: &mut [u16], _| {
-                    fill_from_queue(&buf_cb, out, |s| {
+                    fill_from_queue(&state_cb, out, |s| {
                         ((s.clamp(-1.0, 1.0) * i16::MAX as f32) + 32768.0) as u16
                     });
                 },
@@ -265,7 +275,7 @@ impl RemoteAudioPlayer {
 
         Ok(Self {
             _stream: stream,
-            buffer,
+            state,
             device_sample_rate,
             device_channels,
             max_buffer_samples,
@@ -279,12 +289,6 @@ impl RemoteAudioPlayer {
             return;
         }
 
-        let mut f32_frames = Vec::with_capacity(src_frames * src_channels);
-        for pair in chunk.pcm_i16_le.as_chunks::<2>().0 {
-            let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / i16::MAX as f32;
-            f32_frames.push(sample);
-        }
-
         let dst_frames = if chunk.sample_rate == self.device_sample_rate {
             src_frames
         } else {
@@ -292,9 +296,22 @@ impl RemoteAudioPlayer {
                 .max(1) as usize
         };
 
-        let Ok(mut q) = self.buffer.lock() else {
+        let Ok(mut st) = self.state.lock() else {
             return;
         };
+        let is_newer = st
+            .last_seq
+            .is_none_or(|prev| chunk.seq.wrapping_sub(prev) < 0x8000_0000);
+        if !is_newer {
+            return;
+        }
+        st.last_seq = Some(chunk.seq);
+
+        st.scratch.clear();
+        for pair in chunk.pcm_i16_le.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes([pair[0], pair[1]]) as f32 / i16::MAX as f32;
+            st.scratch.push(sample);
+        }
 
         for df in 0..dst_frames {
             let src_pos = if dst_frames == src_frames {
@@ -308,32 +325,34 @@ impl RemoteAudioPlayer {
 
             for ch in 0..self.device_channels {
                 let s_ch = ch % src_channels;
-                let a = f32_frames[idx0 * src_channels + s_ch];
-                let b = f32_frames[idx1 * src_channels + s_ch];
-                q.push_back(a + (b - a) * frac);
+                let a = st.scratch[idx0 * src_channels + s_ch];
+                let b = st.scratch[idx1 * src_channels + s_ch];
+                st.queue.push_back(a + (b - a) * frac);
             }
         }
 
-        while q.len() > self.max_buffer_samples {
-            q.pop_front();
+        if st.queue.len() > self.max_buffer_samples {
+            let overflow = st.queue.len() - self.max_buffer_samples;
+            st.queue.drain(..overflow);
         }
     }
 
     pub fn clear(&self) {
-        if let Ok(mut q) = self.buffer.lock() {
-            q.clear();
+        if let Ok(mut st) = self.state.lock() {
+            st.queue.clear();
+            st.last_seq = None;
         }
     }
 }
 
 fn fill_from_queue<T: Default + Copy, F: Fn(f32) -> T>(
-    buf: &Arc<Mutex<VecDeque<f32>>>,
+    state: &Arc<Mutex<RemoteAudioState>>,
     out: &mut [T],
     convert: F,
 ) {
-    if let Ok(mut q) = buf.try_lock() {
+    if let Ok(mut st) = state.try_lock() {
         for slot in out.iter_mut() {
-            *slot = match q.pop_front() {
+            *slot = match st.queue.pop_front() {
                 Some(s) => convert(s),
                 None => T::default(),
             };

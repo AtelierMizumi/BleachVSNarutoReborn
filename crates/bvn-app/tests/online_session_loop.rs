@@ -178,6 +178,11 @@ fn host_stream_controller_sends_video_and_receives_guest_input() {
     assert_eq!(host.runtime().last_p1, BvnInputMask::LEFT);
     assert_eq!(host.runtime().last_p2, BvnInputMask::ATTACK);
 
+    assert!(guest.state().stream_stats.frames_total >= 1);
+    assert_eq!(guest.state().stream_stats.width, 800);
+    assert_eq!(guest.state().stream_stats.height, 600);
+    assert!(host.state().stream_stats.frames_total >= 1);
+
     host.handle_action(OverlayAction::Disconnect);
     guest.handle_action(OverlayAction::Disconnect);
 }

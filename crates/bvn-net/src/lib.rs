@@ -6,7 +6,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use bvn_protocol::{
     AudioChunkPacket, ControlMessage, GuestInputDatagram, InputDatagram, VideoFramePacket,
@@ -33,6 +34,9 @@ const STREAM_KIND_INPUT_FALLBACK: u8 = 0x03;
 const STREAM_KIND_VIDEO: u8 = 0x04;
 const STREAM_KIND_AUDIO: u8 = 0x05;
 const STREAM_KIND_GUEST_INPUT_FALLBACK: u8 = 0x06;
+const MAX_IN_FLIGHT_VIDEO_FRAMES: usize = 2;
+const MAX_VIDEO_FRAME_BYTES: usize = 2 * 1024 * 1024;
+const VIDEO_HEADER_LEN: usize = 12;
 
 const DATAGRAM_KIND_LOCKSTEP: u8 = 0x01;
 const DATAGRAM_KIND_GUEST_INPUT: u8 = 0x02;
@@ -57,18 +61,49 @@ pub enum NetError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PathKind {
     Direct,
     Relayed,
+    #[default]
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NetworkTelemetry {
     pub path_kind: PathKind,
     pub rtt_ms: u32,
+    pub jitter_ms: u32,
     pub packets_lost: u64,
+    pub loss_permille: u16,
+    pub tx_kbps: u32,
+    pub rx_kbps: u32,
+    pub video_dropped_backpressure: u64,
+}
+
+/// Computes packet loss in permille (`0..=1000`, where `50` = `5.0%`) for one sample window.
+pub fn compute_loss_permille(delta_lost: u64, delta_sent: u64) -> u16 {
+    let total = delta_sent.saturating_add(delta_lost);
+    delta_lost
+        .saturating_mul(1000)
+        .checked_div(total)
+        .map_or(0, |v| v.min(1000) as u16)
+}
+
+/// Updates EWMA RTT jitter (`RFC 3550`-style `0.75 * prev + 0.25 * |rtt - prev_rtt|`).
+pub fn update_jitter_ewma(prev_jitter: f32, prev_rtt_ms: Option<u32>, curr_rtt_ms: u32) -> f32 {
+    match prev_rtt_ms {
+        None => prev_jitter,
+        Some(prev) => prev_jitter * 0.75 + (curr_rtt_ms.abs_diff(prev) as f32) * 0.25,
+    }
+}
+
+struct InFlightGuard(Arc<AtomicUsize>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -541,12 +576,16 @@ fn spawn_session(
 
     let (swf_plan_tx, swf_plan_rx) = mpsc::channel::<SwfReceivePlan>(4);
     let swf_plan_rx = Arc::new(tokio::sync::Mutex::new(swf_plan_rx));
+    let video_in_flight = Arc::new(AtomicUsize::new(0));
+    let video_dropped_backpressure = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::with_capacity(5);
 
     // Outbound command pump.
     let conn_out = conn.clone();
     let rel_tx_out = reliable_tx.clone();
     let endpoint_out = Arc::clone(&endpoint);
+    let in_flight_out = Arc::clone(&video_in_flight);
+    let dropped_bp_out = Arc::clone(&video_dropped_backpressure);
     tasks.push(
         rt_handle
             .spawn(async move {
@@ -580,13 +619,17 @@ fn spawn_session(
                             }
                         }
                         NetCommand::SendVideoFrame(pkt) => {
-                            if let Ok(encoded) = pkt.encode() {
-                                let conn_vid = conn_out.clone();
-                                tokio::spawn(async move {
-                                    let _ = send_tagged_uni(&conn_vid, STREAM_KIND_VIDEO, &encoded)
-                                        .await;
-                                });
+                            if in_flight_out.load(Ordering::Relaxed) >= MAX_IN_FLIGHT_VIDEO_FRAMES {
+                                dropped_bp_out.fetch_add(1, Ordering::Relaxed);
+                                continue;
                             }
+                            in_flight_out.fetch_add(1, Ordering::AcqRel);
+                            let guard = InFlightGuard(Arc::clone(&in_flight_out));
+                            let conn_vid = conn_out.clone();
+                            tokio::spawn(async move {
+                                let _guard = guard;
+                                let _ = write_video_frame_uni(&conn_vid, &pkt).await;
+                            });
                         }
                         NetCommand::SendAudioChunk(pkt) => {
                             if let Ok(encoded) = pkt.encode() {
@@ -780,9 +823,7 @@ fn spawn_session(
                                 }
                             }
                             STREAM_KIND_VIDEO => {
-                                if let Ok(buf) = recv.read_to_end(2 * 1024 * 1024).await
-                                    && let Ok(pkt) = VideoFramePacket::decode(&buf)
-                                {
+                                if let Ok(pkt) = read_video_frame_uni(&mut recv).await {
                                     let _ = vid_tx.try_send(pkt);
                                 }
                             }
@@ -803,15 +844,29 @@ fn spawn_session(
 
     // Periodic telemetry task (every 500ms).
     let conn_tel = conn;
+    let dropped_bp_tel = video_dropped_backpressure;
     tasks.push(
         rt_handle
             .spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(500));
+                let mut prev_rtt_ms: Option<u32> = None;
+                let mut ewma_jitter: f32 = 0.0;
+                let mut prev_sent: u64 = 0;
+                let mut prev_lost: u64 = 0;
+                let mut prev_tx_bytes: u64 = 0;
+                let mut prev_rx_bytes: u64 = 0;
+                let mut prev_tick = Instant::now();
+
                 loop {
                     interval.tick().await;
                     if conn_tel.close_reason().is_some() {
                         break;
                     }
+                    let now = Instant::now();
+                    let dt_ms = now.saturating_duration_since(prev_tick).as_millis().max(1) as u64;
+                    prev_tick = now;
+
+                    let bp_drops = dropped_bp_tel.load(Ordering::Relaxed);
                     let paths = conn_tel.paths();
                     let telemetry = if let Some(selected) = paths.iter().find(|p| p.is_selected())
                     {
@@ -823,16 +878,47 @@ fn spawn_session(
                             PathKind::Unknown
                         };
                         let stats = selected.stats();
+                        let rtt_ms = selected.rtt().as_millis() as u32;
+                        ewma_jitter = update_jitter_ewma(ewma_jitter, prev_rtt_ms, rtt_ms);
+                        prev_rtt_ms = Some(rtt_ms);
+
+                        let (delta_sent, delta_lost) = if stats.sent_packets < prev_sent {
+                            (stats.sent_packets, stats.lost_packets)
+                        } else {
+                            (
+                                stats.sent_packets.saturating_sub(prev_sent),
+                                stats.lost_packets.saturating_sub(prev_lost),
+                            )
+                        };
+                        let (delta_tx, delta_rx) = if stats.udp_tx.bytes < prev_tx_bytes
+                            || stats.udp_rx.bytes < prev_rx_bytes
+                        {
+                            (stats.udp_tx.bytes, stats.udp_rx.bytes)
+                        } else {
+                            (
+                                stats.udp_tx.bytes.saturating_sub(prev_tx_bytes),
+                                stats.udp_rx.bytes.saturating_sub(prev_rx_bytes),
+                            )
+                        };
+                        prev_sent = stats.sent_packets;
+                        prev_lost = stats.lost_packets;
+                        prev_tx_bytes = stats.udp_tx.bytes;
+                        prev_rx_bytes = stats.udp_rx.bytes;
+
                         NetworkTelemetry {
                             path_kind,
-                            rtt_ms: selected.rtt().as_millis() as u32,
+                            rtt_ms,
+                            jitter_ms: ewma_jitter.round() as u32,
                             packets_lost: stats.lost_packets,
+                            loss_permille: compute_loss_permille(delta_lost, delta_sent),
+                            tx_kbps: ((delta_tx.saturating_mul(8)) / dt_ms) as u32,
+                            rx_kbps: ((delta_rx.saturating_mul(8)) / dt_ms) as u32,
+                            video_dropped_backpressure: bp_drops,
                         }
                     } else {
                         NetworkTelemetry {
-                            path_kind: PathKind::Unknown,
-                            rtt_ms: 0,
-                            packets_lost: 0,
+                            video_dropped_backpressure: bp_drops,
+                            ..Default::default()
                         }
                     };
                     let _ = unreliable_tx.try_send(NetEvent::Telemetry(telemetry));
@@ -881,6 +967,63 @@ async fn send_tagged_uni(conn: &Connection, kind: u8, payload: &[u8]) -> Result<
         .map_err(std::io::Error::other)?;
     send.finish().map_err(std::io::Error::other)?;
     Ok(())
+}
+
+/// Sends a video frame over a uni-stream using a compact fixed 12-byte header
+/// followed directly by the JPEG slice (avoids copying the full frame buffer).
+async fn write_video_frame_uni(conn: &Connection, pkt: &VideoFramePacket) -> Result<(), NetError> {
+    if pkt.jpeg.len() > MAX_VIDEO_FRAME_BYTES {
+        return Err(NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "video frame exceeds 2 MiB limit",
+        )));
+    }
+    let mut header = [0u8; 1 + VIDEO_HEADER_LEN];
+    header[0] = STREAM_KIND_VIDEO;
+    header[1..5].copy_from_slice(&pkt.seq.to_le_bytes());
+    header[5..7].copy_from_slice(&pkt.width.to_le_bytes());
+    header[7..9].copy_from_slice(&pkt.height.to_le_bytes());
+    header[9..13].copy_from_slice(&(pkt.jpeg.len() as u32).to_le_bytes());
+
+    let mut send = conn
+        .open_uni()
+        .await
+        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
+    send.write_all(&header)
+        .await
+        .map_err(std::io::Error::other)?;
+    send.write_all(&pkt.jpeg)
+        .await
+        .map_err(std::io::Error::other)?;
+    send.finish().map_err(std::io::Error::other)?;
+    Ok(())
+}
+
+async fn read_video_frame_uni(recv: &mut RecvStream) -> Result<VideoFramePacket, NetError> {
+    let mut header = [0u8; VIDEO_HEADER_LEN];
+    recv.read_exact(&mut header)
+        .await
+        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
+    let seq = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
+    let width = u16::from_le_bytes(header[4..6].try_into().expect("2 bytes"));
+    let height = u16::from_le_bytes(header[6..8].try_into().expect("2 bytes"));
+    let len = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes")) as usize;
+    if len > MAX_VIDEO_FRAME_BYTES {
+        return Err(NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "video frame exceeds 2 MiB limit",
+        )));
+    }
+    let mut jpeg = vec![0u8; len];
+    recv.read_exact(&mut jpeg)
+        .await
+        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
+    Ok(VideoFramePacket {
+        seq,
+        width,
+        height,
+        jpeg,
+    })
 }
 
 async fn write_control_frame(send: &mut SendStream, msg: &ControlMessage) -> Result<(), NetError> {
