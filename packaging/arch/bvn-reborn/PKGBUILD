@@ -3,7 +3,7 @@
 pkgname=bvn-reborn
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Native Rust port of Bleach vs Naruto 3.3 with built-in iroh P2P hole-punching multiplayer"
+pkgdesc="Runs your copy of Bleach vs Naruto 3.3 with built-in online play"
 arch=('x86_64')
 url="https://github.com/AtelierMizumi/BleachVSNarutoReborn"
 license=('MIT')
@@ -20,6 +20,7 @@ depends=(
 )
 makedepends=(
   'cargo'
+  'git'
   'jdk17-openjdk'
   'pkgconf'
   'wayland'
@@ -33,8 +34,6 @@ optdepends=(
   'wayland: Wayland display support'
   'libx11: X11 display support'
   'xdg-desktop-portal: native file picker dialog'
-  'curl: required by fetch-swf.sh'
-  'python: required by fetch-swf.sh'
 )
 provides=('bvn-reborn')
 conflicts=('bvn-reborn-bin')
@@ -46,6 +45,7 @@ sha256sums=('cebdb3f7019409a0eaaad0f614292630b8f5087580f7231cb67246969ecaff06')
 prepare() {
   cd "BleachVSNarutoReborn-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
+  bash scripts/setup-ruffle.sh
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
@@ -70,7 +70,6 @@ check() {
 package() {
   cd "BleachVSNarutoReborn-${pkgver}"
   install -Dm755 target/release/bvn-reborn "${pkgdir}/usr/bin/bvn-reborn"
-  install -Dm755 scripts/fetch-swf.sh "${pkgdir}/usr/share/bvn-reborn/fetch-swf.sh"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 
@@ -79,7 +78,7 @@ package() {
 [Desktop Entry]
 Type=Application
 Name=Bleach vs Naruto 3.3 Reborn
-Comment=Native Rust port of Bleach vs Naruto 3.3 with P2P multiplayer
+Comment=Play Bleach vs Naruto 3.3 with friends online
 Exec=/usr/bin/bvn-reborn
 Categories=Game;ActionGame;
 Terminal=false

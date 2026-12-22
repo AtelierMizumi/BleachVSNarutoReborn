@@ -4,7 +4,7 @@
 pkgname=bvn-reborn-bin
 pkgver=0.1.0
 pkgrel=1
-pkgdesc="Native Rust port of Bleach vs Naruto 3.3 with built-in iroh P2P hole-punching multiplayer (prebuilt binary)"
+pkgdesc="Runs your copy of Bleach vs Naruto 3.3 with built-in online play (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/AtelierMizumi/BleachVSNarutoReborn"
 license=('MIT')
@@ -25,8 +25,6 @@ optdepends=(
   'wayland: Wayland display support'
   'libx11: X11 display support'
   'xdg-desktop-portal: native file picker dialog'
-  'curl: required by fetch-swf.sh'
-  'python: required by fetch-swf.sh'
 )
 provides=('bvn-reborn')
 conflicts=('bvn-reborn')
@@ -38,7 +36,6 @@ sha256sums=('e89c530ad1e7dd7049e9612500edeccc23b49578b35eb7420b988d92f24f9b23')
 package() {
   cd "bvn-reborn-v${pkgver}-linux-x86_64"
   install -Dm755 bvn-reborn "${pkgdir}/usr/bin/bvn-reborn"
-  install -Dm755 scripts/fetch-swf.sh "${pkgdir}/usr/share/bvn-reborn/fetch-swf.sh"
   install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 
@@ -47,7 +44,7 @@ package() {
 [Desktop Entry]
 Type=Application
 Name=Bleach vs Naruto 3.3 Reborn
-Comment=Native Rust port of Bleach vs Naruto 3.3 with P2P multiplayer
+Comment=Play Bleach vs Naruto 3.3 with friends online
 Exec=/usr/bin/bvn-reborn
 Categories=Game;ActionGame;
 Terminal=false

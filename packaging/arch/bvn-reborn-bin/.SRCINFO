@@ -1,5 +1,5 @@
 pkgbase = bvn-reborn-bin
-	pkgdesc = Native Rust port of Bleach vs Naruto 3.3 with built-in iroh P2P hole-punching multiplayer (prebuilt binary)
+	pkgdesc = Runs your copy of Bleach vs Naruto 3.3 with built-in online play (prebuilt binary)
 	pkgver = 0.1.0
 	pkgrel = 1
 	url = https://github.com/AtelierMizumi/BleachVSNarutoReborn
@@ -20,8 +20,6 @@ pkgbase = bvn-reborn-bin
 	optdepends = wayland: Wayland display support
 	optdepends = libx11: X11 display support
 	optdepends = xdg-desktop-portal: native file picker dialog
-	optdepends = curl: required by fetch-swf.sh
-	optdepends = python: required by fetch-swf.sh
 	provides = bvn-reborn
 	conflicts = bvn-reborn
 	options = !strip

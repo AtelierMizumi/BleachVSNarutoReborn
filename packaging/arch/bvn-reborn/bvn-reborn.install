@@ -1,14 +1,8 @@
 post_install() {
   cat <<'EOF'
 ==> Bleach vs Naruto 3.3 Reborn installed.
-==>
-==> Play as Online P2P Guest (no game.swf needed):
-==>   Launch 'bvn-reborn', press F1 -> paste Host Room Code -> Join.
-==>
-==> Play Offline or Host a P2P Room:
-==>   Fetch & verify standalone game.swf into your user cache once:
-==>     bash /usr/share/bvn-reborn/fetch-swf.sh ~/.cache/bvn-reborn/game.swf
-==>   Or select any local game.swf via F1 -> 'Select game.swf...' or '--swf <path>'.
+==> On first launch, choose your own Bleach vs Naruto 3.3 game.swf.
+==> To play online, both players need the same game.swf; press F1 to open the room menu.
 EOF
 }
 

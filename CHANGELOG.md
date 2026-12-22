@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Lockstep online play: both computers run the game and exchange only inputs, with automatic input delay and a state comparison every second.
+- Rematch in the same room, gamepad support, and a room menu that works without a mouse.
+- Vietnamese interface. `--mute`.
+
+### Changed
+- **Both players now need their own copy of the same `game.swf`.** The protocol is not compatible with 0.1.x.
+- Ruffle is built from a pinned revision with local patches; run `scripts/setup-ruffle.sh` before building.
+
+### Removed
+- Video streaming from host to guest, sending the game file to a guest, and automatic download of `game.swf`.
+
+### Fixed
+- Games no longer slow down over a long session (Ruffle kept every clip whose method had been bound).
+- The game keeps running when its window is covered.
+
 ## [0.1.1] - 2026-12-17
 
 ### Fixed

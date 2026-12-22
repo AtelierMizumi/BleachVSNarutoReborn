@@ -12,6 +12,8 @@ if [ "${1:-}" != "--force" ] && [ -f "$DIR/.bvn-stamp" ] && [ "$(cat "$DIR/.bvn-
 fi
 mkdir -p "$DIR"
 [ -d "$DIR/.git" ] || git -C "$DIR" init -q
+# Windows Git would otherwise rewrite line endings and the patches would not apply.
+git -C "$DIR" config core.autocrlf false
 git -C "$DIR" fetch -q --depth 1 "$URL" "$REV"
 git -C "$DIR" checkout -q -f "$REV"
 for p in patches/ruffle/*.patch; do git -C "$DIR" apply --whitespace=nowarn "../../$p"; done

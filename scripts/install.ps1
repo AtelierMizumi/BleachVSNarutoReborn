@@ -2,7 +2,6 @@
 param(
     [string]$Version = $(if ($env:BVN_VERSION) { $env:BVN_VERSION } else { "latest" }),
     [string]$InstallDir = $(if ($env:BVN_INSTALL_DIR) { $env:BVN_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\bvn-reborn" }),
-    [switch]$WithSwf = ($env:BVN_WITH_SWF -eq "1"),
     [switch]$NoShortcut = ($env:BVN_NO_SHORTCUT -eq "1"),
     [switch]$NoPath = ($env:BVN_NO_PATH -eq "1"),
     [switch]$DryRun = ($env:BVN_DRY_RUN -eq "1"),
@@ -101,7 +100,6 @@ if ($DryRun) {
     Write-Log "[dry-run] Would verify SHA-256 and extract to $InstallDir"
     if (-not $NoPath) { Write-Log "[dry-run] Would add $InstallDir to User PATH" }
     if (-not $NoShortcut) { Write-Log "[dry-run] Would create shortcut $ShortcutPath" }
-    if ($WithSwf) { Write-Log "[dry-run] Would fetch verified game.swf -> $CacheDir\game.swf" }
     exit 0
 }
 
@@ -158,22 +156,9 @@ try {
         Write-Log "Created Start Menu shortcut -> $ShortcutPath"
     }
 
-    if ($WithSwf) {
-        $FetchScript = Join-Path $InstallDir "scripts\fetch-swf.ps1"
-        if (Test-Path -LiteralPath $FetchScript) {
-            Write-Log "Fetching & verifying standalone game.swf..."
-            & $FetchScript -UseCacheDir
-        } else {
-            Write-Warning "scripts\fetch-swf.ps1 missing; fetch game.swf manually."
-        }
-    }
-
     Write-Host ""
     Write-Log "Done! Open a new terminal and run 'bvn-reborn', or launch from the Start Menu."
-    if (-not $WithSwf) {
-        Write-Log "Guests do not need game.swf. Hosts/Offline players can run:"
-        Write-Log "  & `"$InstallDir\scripts\fetch-swf.ps1`" -UseCacheDir"
-    }
+    Write-Log "On first launch, choose your own Bleach vs Naruto 3.3 game.swf. Both players need the same file."
 } finally {
     Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }

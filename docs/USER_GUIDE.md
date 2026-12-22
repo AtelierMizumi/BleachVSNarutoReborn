@@ -1,98 +1,47 @@
-# User Guide — Bleach vs Naruto 3.3 Reborn
+# User Guide
 
-Complete guide to playing offline and online P2P with the lowest possible latency, reading the HUD, configuring presets, remapping controls, and troubleshooting common issues.
+## Playing online
 
----
+Both players need this app in the same version and the same `game.swf` (3.3).
 
-## 1. Roles: Host vs Guest
+1. **Host:** press **F1** → **Create room** → **Copy code**, and send the code to your friend.
+2. **Guest:** copy the code, press **F1** → **Paste code and join**.
+3. After a short preparation both of you are at character select. The host is P1 and the guest is P2. Both use the keys shown under F1 → Controls.
 
-| Role | Needs `game.swf`? | Controls | Notes |
-|---|---|---|---|
-| **Offline (1P / Local 2P)** | Yes | P1 (`WASD + JKL UIO`) & P2 (`Arrows + Num 1..6`) | Zero-copy native GPU rendering at 1:1 speed |
-| **Online Host** | Yes | Player 1 (`WASD + JKL UIO`) | Runs Flash engine locally, streams video + audio to Guest |
-| **Online Guest** | **No** | Local P1 keys drive **Player 2** | Receives low-latency video/audio, sends edge-triggered inputs immediately |
+**Rematch** (F1) takes both players back to character select in the same room. Closing the room returns you to the normal offline game with your own save data. Online matches start from a clean save on both sides, so unlocks and settings from your own save do not apply there.
 
----
+An online match cannot be paused by opening the F1 menu: the game goes on for your friend, and your fighter stands still.
 
-## 2. Step-by-Step Online P2P Match
+## Input delay and ping
 
-1. **Host:**
-   - Launch `bvn-reborn` (ensure `game.swf` is loaded; the app auto-downloads and verifies it on first run unless `--no-auto-download` is passed).
-   - Press **`F1`** → **Play & P2P** tab → choose a **Stream Preset** (recommended: **`Low Latency (WAN)`** for internet matches).
-   - Click **Host Room** → wait 1–3 seconds for the Room Code (`endpoint1...`) → click **Copy Room Code** and send it to your opponent.
-   - Once connected, close the menu (`F1` / **Close (F1)**) and pick **TEAM VS PEOPLE** or **SINGLE VS PEOPLE** inside *Bleach vs Naruto*.
-2. **Guest:**
-   - Launch `bvn-reborn` (you do **not** need `game.swf`; any background download cancels automatically when joining).
-   - Press **`F1`** → **Play & P2P** tab → paste the Room Code (`Ctrl+V`) into **Join Online Room** → click **Join**.
-   - Play using your own **P1 keys** (`WASD + JKL UIO`) — the Host maps them directly into Player 2.
+Both computers must know both players' keys before showing a frame, so every key press is held back by a few frames. The host's app measures the connection and chooses this delay when the match starts. The host can fix it by hand under F1 → Settings.
 
----
-
-## 3. Controls & System Hotkeys
-
-### Gameplay Controls
-
-| Action | Player 1 (Offline / Host / Guest) | Player 2 (Local Offline Only) |
-|---|---|---|
-| Move (Up / Down / Left / Right) | `W` `S` `A` `D` | `↑` `↓` `←` `→` |
-| Attack / Jump / Dash | `J` / `K` / `L` | `Num 1` / `Num 2` / `Num 3` |
-| Skill / Ultimate / Assist | `U` / `I` / `O` | `Num 4` / `Num 5` / `Num 6` |
-| Start / Back | `Enter` / `Esc` | `Num 0` / `Backspace` |
-
-You can rebind any P1 key inside **`F1` → Settings → Local Keybinds (P1 / Guest)**. Duplicate assignments are flagged automatically, and **Reset Defaults** restores `WASD + JKL UIO`.
-
-### System Hotkeys
-
-| Key | Action |
+| Ping | What to expect |
 |---|---|
-| **`F1`** | Open / close overlay menu (`Play & P2P` · `Settings` · `Guide`) |
-| **`F2`** | Show / hide bottom-center HUD pill |
-| **`F3`** | Switch HUD between **Compact** and **Detailed** telemetry |
+| up to about 60 ms | Comfortable |
+| 60 to 120 ms | Playable, noticeably heavier |
+| above 120 ms | Sluggish; combos are hard to time |
 
----
+These ranges are estimates. If the game often shows "Waiting for your opponent", raise the delay by one or two; a wired connection helps more than anything else.
 
-## 4. Stream Presets & Latency Tuning
+## Controls
 
-Because Host-Stream sends rendered frames over P2P, keeping frame size small is the single biggest win for responsiveness on internet links:
+| Action | You (online, or P1 offline) | P2 on the same computer | Gamepad |
+|---|---|---|---|
+| Move | `W` `A` `S` `D` | Arrow keys | D-pad or left stick |
+| Attack / Jump / Dash | `J` / `K` / `L` | Numpad `1` / `2` / `3` | West / South / East |
+| Skill / Ultimate / Assist | `U` / `I` / `O` | Numpad `4` / `5` / `6` | North / right shoulder / left shoulder |
+| Start / Back | `Enter` / `Esc` | Numpad `0` / `Backspace` | Start / Select |
+| Room menu | `F1` | | Guide, or click the right stick |
+| Connection status | `F2` | | |
 
-| Preset | Resolution | FPS | JPEG Quality | Recommended For |
-|---|---|---|---|---|
-| **Low Latency (WAN)** *(default)* | `800×600` (Native) | `30 FPS` | `75%` (`4:2:2`) | Internet matches. BVN animates natively at `30 Hz`, so this matches original speed with minimal bandwidth. |
-| **Balanced** | `800×600` (Native) | `60 FPS` | `82%` (`4:2:2`) | Fast Wi-Fi / low-ping broadband (`RTT < 35 ms`). |
-| **Crisp LAN** | `1200×900` (HD) | `60 FPS` | `90%` (`4:4:4`) | Local LAN / gigabit fiber (`RTT < 15 ms`). |
+In the room menu, move with the arrow keys or D-pad, confirm with `Enter` or South, and close with `Esc` or East.
 
-### Built-in Low-Latency Optimizations
-- **Adaptive Quality (ON by default):** Automatically steps effective JPEG quality down (floor `52%`) if RTT spikes above `100 ms`, packet loss reaches `2%`, jitter exceeds `25 ms`, or frames drop—and recovers gradually once the link stays clean. Your saved target quality is never overwritten.
-- **Immediate Edge-Driven Guest Input:** Press/release edges are sent immediately over QUIC datagrams (no wait for the next 60 Hz tick) with a 4-frame action-button history to recover quick taps lost to isolated UDP drops.
-- **Non-Blocking Double-Buffered GPU Readback:** Host captures frames asynchronously without stalling the main render thread.
-- **Tight Audio Jitter Buffer & Presentation:** `Mailbox` VSync (with `Fifo` fallback), `desired_maximum_frame_latency = 1`, zero-copy raw video headers, and a capped ~75 ms remote audio buffer prevent bufferbloat.
+## When something goes wrong
 
-> **Honest limitation:** Host-Stream always incurs roughly `RTT / 2 + encode/decode` delay for Guest inputs. For zero-lag local rendering under true fighting-game conditions, both peers need local deterministic simulation (tracked separately in `BleachVSNarutoRevamp`).
-
----
-
-## 5. Reading the Bottom-Center HUD
-
-The HUD sits at the **bottom-center** between P1 and P2 Qi gauges so HP bars and title text stay unobstructed.
-
-- **Compact mode (`F3`):** `● Excellent · HOST P1 · Direct · 18ms · 30fps · F1 Menu · F3+`
-- **Detailed mode (`F3`):** Adds jitter (`±ms`), estimated 1-way delay, active JPEG quality (`Q75%`), bitrate (`Mbps`), encode/decode time (`ms`), packet loss (`%`), dropped frames, local FPS, and RAM (`MB`).
-
-| Health Badge | Meaning | What To Do |
-|---|---|---|
-| **● Excellent** | `Direct`, `RTT ≤ 45 ms`, low jitter/loss | Play normally; try `Balanced` if desired |
-| **● Good** | `RTT ≤ 90 ms` or clean `Relay` | Keep `Low Latency (WAN)` preset |
-| **● Fair** | `RTT 91–160 ms`, jitter `> 20 ms`, or loss `≥ 2%` | Confirm `Adaptive Quality` is ON; switch to Ethernet |
-| **● Poor** | `RTT > 160 ms`, loss `≥ 5%`, or stalled stream | Check firewall/UDP, close heavy downloads, or retry host/guest |
-
----
-
-## 6. Troubleshooting
-
-- **`Invalid Room Code`:** Copy the entire `endpoint1...` line (line wraps from chat apps are stripped automatically, missing characters are not).
-- **Stuck on `Relayed` / high ping:** Both routers' NAT blocked direct UDP hole punching. Allow UDP traffic for `bvn-reborn` in your firewall, or connect on the same LAN / closer network.
-- **Guest sees `Waiting for Host video stream...`:** Confirm the Host did not minimize the window on an aggressive compositor and check `F1` → **Settings** (`Low Latency (WAN)`).
-- **No sound on Guest:** Verify Host audio device is active (`TeeCpalAudioBackend` tees Host PCM output); check system volume/output device.
-- **Need logs for a bug report:** Run `./bvn-reborn --debug` to log FPS, frame timings, RSS, and P2P path/telemetry details.
-
-For OS installation instructions and package builds, see [INSTALL.md](INSTALL.md).
+- **"The two computers have different game.swf files":** one of you has another version of the game. Use the same file on both sides.
+- **"The two computers run different versions of this app":** update both.
+- **"That room code is not valid":** copy the whole code again.
+- **"The two games went out of sync":** the app stopped the match because the two games no longer agreed. Choose **Rematch** to go on. A replay was saved in the `desync` folder of the app's data directory (`~/.local/share/bvn-reborn/desync` on Linux, `%LOCALAPPDATA%\bvn-reborn\desync` on Windows); please attach the files from both computers to a bug report.
+- **Cannot connect:** allow UDP for the app in the firewall on both sides, then try with the other player hosting.
+- **Logs:** start the app with `--debug`.

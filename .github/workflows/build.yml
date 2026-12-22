@@ -35,6 +35,10 @@ jobs:
         with:
           components: clippy
 
+      - name: Fetch and patch Ruffle
+        shell: bash
+        run: bash scripts/setup-ruffle.sh
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Run workspace tests
@@ -47,3 +51,18 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release -p bvn-app
+
+      # Replays an input script against a local game.swf; the output must match between systems.
+      - name: Build sync probe
+        run: cargo build --release -p bvn-runtime --example sync_probe
+
+      - name: Upload binaries for manual cross-system checks
+        uses: actions/upload-artifact@v4
+        with:
+          name: bvn-check-${{ runner.os }}
+          path: |
+            target/release/bvn-reborn
+            target/release/bvn-reborn.exe
+            target/release/examples/sync_probe
+            target/release/examples/sync_probe.exe
+            tests/scripts/

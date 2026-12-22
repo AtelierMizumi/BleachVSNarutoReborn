@@ -56,6 +56,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Fetch and patch Ruffle
+        shell: bash
+        run: bash scripts/setup-ruffle.sh
+
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
@@ -67,11 +71,10 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           PKG="bvn-reborn-${TAG}-linux-x86_64"
-          mkdir -p "dist/${PKG}/scripts"
+          mkdir -p "dist/${PKG}"
           cp target/release/bvn-reborn "dist/${PKG}/"
           cp README.md LICENSE "dist/${PKG}/"
-          cp scripts/fetch-swf.sh "dist/${PKG}/scripts/"
-          chmod +x "dist/${PKG}/bvn-reborn" "dist/${PKG}/scripts/fetch-swf.sh"
+          chmod +x "dist/${PKG}/bvn-reborn"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "SHA256SUMS-linux-x86_64.txt")
 
@@ -81,10 +84,9 @@ jobs:
         run: |
           $Tag = "${{ steps.tag.outputs.name }}"
           $Pkg = "bvn-reborn-$Tag-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "dist/$Pkg/scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$Pkg" | Out-Null
           Copy-Item "target/release/bvn-reborn.exe" "dist/$Pkg/"
           Copy-Item "README.md", "LICENSE" "dist/$Pkg/"
-          Copy-Item "scripts/fetch-swf.ps1" "dist/$Pkg/scripts/"
           Compress-Archive -Path "dist/$Pkg" -DestinationPath "dist/$Pkg.zip" -Force
           $Hash = (Get-FileHash "dist/$Pkg.zip" -Algorithm SHA256).Hash.ToLower()
           "$Hash  $Pkg.zip" | Out-File -FilePath "dist/SHA256SUMS-windows-x86_64.txt" -Encoding ascii

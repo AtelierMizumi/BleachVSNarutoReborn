@@ -11,7 +11,6 @@ DATA_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/bvn-reborn"
 APPS_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
 CACHE_DIR="${XDG_CACHE_HOME:-${HOME}/.cache}/bvn-reborn"
 ARCHIVE_PATH=""
-WITH_SWF=0
 NO_DESKTOP=0
 DRY_RUN=0
 UNINSTALL=0
@@ -36,16 +35,14 @@ Options:
   --version <vX.Y.Z>   Release tag to install (default: latest)
   --dir <PATH>         Binary install directory (default: ~/.local/bin)
   --archive <PATH>     Install from a local .tar.gz archive (offline/testing)
-  --with-swf           Also fetch & verify standalone BVN 3.3 game.swf into cache
   --no-desktop         Skip creating ~/.local/share/applications/bvn-reborn.desktop
   --dry-run            Print planned steps without modifying any files
-  --uninstall          Remove installed binary, helper script, and .desktop shortcut
+  --uninstall          Remove installed binary and .desktop shortcut
   --purge              With --uninstall, also remove cached game.swf, config, and saves
   -h, --help           Show this help message
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash
-  curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash -s -- --with-swf
   ./scripts/install.sh --uninstall
 EOF
 }
@@ -74,10 +71,6 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "--archive requires an argument"
       ARCHIVE_PATH="$2"
       shift 2
-      ;;
-    --with-swf)
-      WITH_SWF=1
-      shift
       ;;
     --no-desktop)
       NO_DESKTOP=1
@@ -203,6 +196,7 @@ To build ${APP_NAME} from source on macOS:
   4. Build & install:
      git clone https://github.com/${REPO}.git
      cd BleachVSNarutoReborn
+     bash scripts/setup-ruffle.sh
      cargo install --path crates/bvn-app --locked
 
 EOF
@@ -219,12 +213,10 @@ EOF
   require_cmd git
   log "Building from source with cargo (this takes several minutes on first build)..."
   git clone --depth 1 "https://github.com/${REPO}.git" "${TMP_DIR}/src"
-  (cd "${TMP_DIR}/src" && cargo build --release -p bvn-app)
-  mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
+  (cd "${TMP_DIR}/src" && bash scripts/setup-ruffle.sh && cargo build --release -p bvn-app)
+  mkdir -p "${INSTALL_DIR}"
   cp "${TMP_DIR}/src/target/release/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"
   chmod +x "${INSTALL_DIR}/${BIN_NAME}"
-  cp "${TMP_DIR}/src/scripts/fetch-swf.sh" "${DATA_DIR}/fetch-swf.sh"
-  chmod +x "${DATA_DIR}/fetch-swf.sh"
 }
 
 install_linux_binary() {
@@ -269,9 +261,6 @@ install_linux_binary() {
       if [[ "${NO_DESKTOP}" -eq 0 ]]; then
         log "[dry-run] Would create desktop entry -> ${APPS_DIR}/bvn-reborn.desktop"
       fi
-      if [[ "${WITH_SWF}" -eq 1 ]]; then
-        log "[dry-run] Would fetch & verify game.swf -> ${CACHE_DIR}/game.swf"
-      fi
       return 0
     fi
 
@@ -292,17 +281,10 @@ install_linux_binary() {
   extracted_bin="$(find "${TMP_DIR}" -type f -name "${BIN_NAME}" | head -n 1)"
   [[ -n "${extracted_bin}" ]] || die "Extracted archive did not contain '${BIN_NAME}'"
 
-  mkdir -p "${INSTALL_DIR}" "${DATA_DIR}"
+  mkdir -p "${INSTALL_DIR}"
   cp "${extracted_bin}" "${INSTALL_DIR}/${BIN_NAME}"
   chmod +x "${INSTALL_DIR}/${BIN_NAME}"
   log "Installed binary -> ${INSTALL_DIR}/${BIN_NAME}"
-
-  local extracted_helper
-  extracted_helper="$(find "${TMP_DIR}" -type f -name "fetch-swf.sh" | head -n 1 || true)"
-  if [[ -n "${extracted_helper}" ]]; then
-    cp "${extracted_helper}" "${DATA_DIR}/fetch-swf.sh"
-    chmod +x "${DATA_DIR}/fetch-swf.sh"
-  fi
 
   if [[ "${NO_DESKTOP}" -eq 0 ]]; then
     mkdir -p "${APPS_DIR}"
@@ -310,7 +292,7 @@ install_linux_binary() {
 [Desktop Entry]
 Type=Application
 Name=${APP_NAME}
-Comment=Native Rust port of Bleach vs Naruto 3.3 with P2P multiplayer
+Comment=Play Bleach vs Naruto 3.3 with friends online
 Exec=${INSTALL_DIR}/${BIN_NAME}
 Categories=Game;ActionGame;
 Terminal=false
@@ -332,16 +314,6 @@ case "${OS}" in
     ;;
 esac
 
-if [[ "${DRY_RUN}" -eq 0 && "${WITH_SWF}" -eq 1 ]]; then
-  local_cache_swf="${CACHE_DIR}/game.swf"
-  if [[ -x "${DATA_DIR}/fetch-swf.sh" ]] && command -v python3 >/dev/null 2>&1; then
-    log "Fetching & verifying standalone Bleach vs Naruto 3.3 game.swf..."
-    bash "${DATA_DIR}/fetch-swf.sh" "${local_cache_swf}"
-  else
-    warn "Skipping --with-swf because python3 or fetch-swf.sh is unavailable."
-  fi
-fi
-
 if [[ "${DRY_RUN}" -eq 0 ]]; then
   if [[ ":${PATH}:" != *":${INSTALL_DIR}:"* ]]; then
     printf '\n'
@@ -353,8 +325,5 @@ if [[ "${DRY_RUN}" -eq 0 ]]; then
   fi
 
   log "Done! Run '${BIN_NAME}' (or '${INSTALL_DIR}/${BIN_NAME}') to launch."
-  if [[ "${WITH_SWF}" -eq 0 ]]; then
-    log "Guests do not need game.swf. Hosts/Offline players can run:"
-    log "  bash ${DATA_DIR}/fetch-swf.sh ${CACHE_DIR}/game.swf"
-  fi
+  log "On first launch, choose your own Bleach vs Naruto 3.3 game.swf. Both players need the same file."
 fi
