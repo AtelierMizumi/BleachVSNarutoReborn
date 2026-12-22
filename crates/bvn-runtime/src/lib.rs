@@ -2,6 +2,7 @@ pub mod audio;
 pub mod input;
 pub mod ruffle_backend;
 pub mod stream_codec;
+pub mod sync_audio;
 
 use bvn_protocol::BvnInputMask;
 use thiserror::Error;

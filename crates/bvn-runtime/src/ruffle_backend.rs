@@ -613,6 +613,7 @@ pub struct RuffleRuntime {
     rendered_once: bool,
     tick_count: u64,
     offline_storage_dir: Option<PathBuf>,
+    online: bool,
 }
 
 impl RuffleRuntime {
@@ -630,6 +631,7 @@ impl RuffleRuntime {
             rendered_once: false,
             tick_count: 0,
             offline_storage_dir: None,
+            online: false,
         }
     }
 
@@ -666,6 +668,7 @@ impl RuffleRuntime {
             rendered_once: false,
             tick_count: 0,
             offline_storage_dir,
+            online: false,
         })
     }
 
@@ -770,6 +773,9 @@ impl RuffleRuntime {
     }
 
     pub fn send_mouse_move(&mut self, x: f64, y: f64) {
+        if self.online {
+            return; // The peer cannot see our pointer; the mouse would desync the match.
+        }
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
@@ -784,6 +790,9 @@ impl RuffleRuntime {
         button: ruffle_core::events::MouseButton,
         pressed: bool,
     ) {
+        if self.online {
+            return;
+        }
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
@@ -854,7 +863,12 @@ impl RuffleRuntime {
                     .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
                 builder = builder
                     .with_renderer(wgpu_backend)
-                    .with_boxed_audio(audio_factory());
+                    .with_boxed_audio(match mode {
+                        RuntimeMode::Offline => audio_factory(),
+                        RuntimeMode::Online { .. } => {
+                            Box::new(crate::sync_audio::SyncAudioBackend::open_default())
+                        }
+                    });
             }
         }
 
@@ -878,6 +892,7 @@ impl RuffleRuntime {
 
         let player = builder.build();
         self.player = Some(player);
+        self.online = matches!(mode, RuntimeMode::Online { .. });
         self.tick_count = 0;
         self.last_digest.store(0, Ordering::Relaxed);
         self.digest_tick.store(u64::MAX, Ordering::Relaxed);
@@ -939,7 +954,10 @@ impl GameRuntime for RuffleRuntime {
     }
 
     fn state_digest(&self) -> u64 {
-        self.raw_frame_digest() ^ self.tick_count.rotate_left(17)
+        self.player
+            .as_ref()
+            .and_then(|player| player.lock().ok().map(|mut guard| guard.sync_digest()))
+            .unwrap_or(0)
     }
 
     fn release_all_inputs(&mut self) {

@@ -10,3 +10,4 @@ packaging/arch/*/pkg/
 *.pkg.tar.*
 .DS_Store
 Thumbs.db
+/third_party/

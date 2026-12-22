@@ -1,0 +1,424 @@
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index df157866..22a50ca3 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -12,6 +12,7 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
++libm = "0.2.16"
+ async-channel = { workspace = true }
+ bitflags = { workspace = true }
+ bitstream-io = { workspace = true }
+diff --git a/core/src/avm1/activation.rs b/core/src/avm1/activation.rs
+index adea4a13..b5d2ca45 100644
+--- a/core/src/avm1/activation.rs
++++ b/core/src/avm1/activation.rs
+@@ -26,7 +26,6 @@ use std::fmt;
+ use swf::avm1::read::Reader;
+ use swf::avm1::types::*;
+ use url::form_urlencoded;
+-use web_time::Instant;
+ 
+ use super::object_reference::MovieClipReference;
+ 
+@@ -1262,7 +1261,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
+             *self.context.time_offset += 1;
+         }
+ 
+-        let time = Instant::now()
++        let time = self.context.virtual_now
+             .duration_since(self.context.start_time)
+             .as_millis() as u32;
+         let result = time.wrapping_add(*self.context.time_offset);
+diff --git a/core/src/avm2/globals/flash/utils.rs b/core/src/avm2/globals/flash/utils.rs
+index 2acc2972..e801f0b9 100644
+--- a/core/src/avm2/globals/flash/utils.rs
++++ b/core/src/avm2/globals/flash/utils.rs
+@@ -8,7 +8,6 @@ use crate::avm2::{Activation, Error, Value};
+ use crate::string::AvmString;
+ use crate::string::WString;
+ use std::fmt::Write;
+-use web_time::Instant;
+ 
+ pub mod byte_array;
+ pub mod dictionary;
+@@ -21,7 +20,7 @@ pub fn get_timer<'gc>(
+     _this: Value<'gc>,
+     _args: FunctionArgs<'_, 'gc>,
+ ) -> Result<Value<'gc>, Error<'gc>> {
+-    Ok((Instant::now()
++    Ok((activation.context.virtual_now
+         .duration_since(activation.context.start_time)
+         .as_millis() as u32)
+         .into())
+diff --git a/core/src/avm2/globals/math.rs b/core/src/avm2/globals/math.rs
+index b423a4e0..80bab171 100644
+--- a/core/src/avm2/globals/math.rs
++++ b/core/src/avm2/globals/math.rs
+@@ -23,17 +23,17 @@ macro_rules! wrap_std {
+ }
+ 
+ wrap_std!(abs, f64::abs);
+-wrap_std!(acos, f64::acos);
+-wrap_std!(asin, f64::asin);
+-wrap_std!(atan, f64::atan);
++wrap_std!(acos, libm::acos);
++wrap_std!(asin, libm::asin);
++wrap_std!(atan, libm::atan);
+ wrap_std!(ceil, f64::ceil);
+-wrap_std!(cos, f64::cos);
+-wrap_std!(exp, f64::exp);
++wrap_std!(cos, libm::cos);
++wrap_std!(exp, libm::exp);
+ wrap_std!(floor, f64::floor);
+-wrap_std!(log, f64::ln);
+-wrap_std!(sin, f64::sin);
++wrap_std!(log, libm::log);
++wrap_std!(sin, libm::sin);
+ wrap_std!(sqrt, f64::sqrt);
+-wrap_std!(tan, f64::tan);
++wrap_std!(tan, libm::tan);
+ 
+ pub fn call_handler<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+@@ -71,7 +71,7 @@ pub fn atan2<'gc>(
+     let y = args.get_f64(0);
+     let x = args.get_f64(1);
+ 
+-    Ok(f64::atan2(y, x).into())
++    Ok(libm::atan2(y, x).into())
+ }
+ 
+ pub fn max<'gc>(
+@@ -140,7 +140,7 @@ pub fn pow<'gc>(
+         }
+     }
+ 
+-    Ok(f64::powf(n, p).into())
++    Ok(libm::pow(n, p).into())
+ }
+ 
+ pub fn random<'gc>(
+diff --git a/core/src/avm2/globals/number.rs b/core/src/avm2/globals/number.rs
+index 183337a3..ecf9fd9d 100644
+--- a/core/src/avm2/globals/number.rs
++++ b/core/src/avm2/globals/number.rs
+@@ -67,18 +67,18 @@ fn to_fixed(number: f64, digits: usize) -> String {
+ }
+ 
+ fn to_precision(number: f64, wanted_digits: usize) -> String {
+-    let mut available_digits = number.abs().log10().floor();
++    let mut available_digits = libm::log10(number.abs()).floor();
+     if available_digits.is_nan() || available_digits.is_infinite() {
+         available_digits = 1.0;
+     }
+ 
+-    let precision = (number * 10.0_f64.powf(wanted_digits as f64 - available_digits - 1.0)).floor()
+-        / 10.0_f64.powf(wanted_digits as f64 - available_digits - 1.0);
++    let precision = (number * libm::pow(10.0, wanted_digits as f64 - available_digits - 1.0)).floor()
++        / libm::pow(10.0, wanted_digits as f64 - available_digits - 1.0);
+ 
+     if (wanted_digits as f64) <= available_digits {
+         format!(
+             "{}e{}{}",
+-            precision / 10.0_f64.powf(available_digits),
++            precision / libm::pow(10.0, available_digits),
+             if available_digits < 0.0 { "-" } else { "+" },
+             available_digits.abs()
+         )
+diff --git a/core/src/avm_rng.rs b/core/src/avm_rng.rs
+index cee7f19b..867dd42c 100644
+--- a/core/src/avm_rng.rs
++++ b/core/src/avm_rng.rs
+@@ -15,6 +15,11 @@ pub struct AvmRng {
+ }
+ 
+ impl AvmRng {
++    /// Raw generator state, used to compare two lockstep peers.
++    pub fn state(&self) -> u32 {
++        self.u_value
++    }
++
+     fn init_with_seed(&mut self, seed: u32) {
+         self.u_value = seed;
+     }
+diff --git a/core/src/context.rs b/core/src/context.rs
+index 8b02cb56..92cdf9c1 100644
+--- a/core/src/context.rs
++++ b/core/src/context.rs
+@@ -192,6 +192,7 @@ pub struct UpdateContext<'gc> {
+ 
+     /// The instant at which the SWF was launched.
+     pub start_time: Instant,
++    pub virtual_now: Instant,
+ 
+     /// The instant at which the current update started.
+     pub update_start: Instant,
+diff --git a/core/src/display_object.rs b/core/src/display_object.rs
+index 61b8ae19..c8014899 100644
+--- a/core/src/display_object.rs
++++ b/core/src/display_object.rs
+@@ -504,8 +504,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+             // This can produce some surprising results due to the overlap between flipping/rotation/skewing.
+             // For example, in Flash, using Modify->Transform->Flip Horizontal and then tracing _xscale, _yscale, and _rotation
+             // will output 100, 100, and 180. (a horizontal flip could also be a 180 degree skew followed by 180 degree rotation!)
+-            let rotation_x = f64::atan2(b, a);
+-            let rotation_y = f64::atan2(-c, d);
++            let rotation_x = libm::atan2(b, a);
++            let rotation_y = libm::atan2(-c, d);
+             let scale_x = f64::sqrt(a * a + b * b);
+             let scale_y = f64::sqrt(c * c + d * d);
+             self.rotation.set(Degrees::from_radians(rotation_x));
+@@ -540,10 +540,10 @@ impl<'gc> DisplayObjectBase<'gc> {
+         }
+ 
+         let skew = self.skew.get();
+-        let cos_x = f64::cos(degrees.into_radians());
+-        let sin_x = f64::sin(degrees.into_radians());
+-        let cos_y = f64::cos(degrees.into_radians() + skew);
+-        let sin_y = f64::sin(degrees.into_radians() + skew);
++        let cos_x = libm::cos(degrees.into_radians());
++        let sin_x = libm::sin(degrees.into_radians());
++        let cos_y = libm::cos(degrees.into_radians() + skew);
++        let sin_y = libm::sin(degrees.into_radians() + skew);
+         let scale_x = self.scale_x.get().unit();
+         let scale_y = self.scale_y.get().unit();
+         let mut matrix = self.matrix.get();
+@@ -581,8 +581,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+             rot = 0.0;
+         }
+ 
+-        let cos = f64::cos(rot);
+-        let sin = f64::sin(rot);
++        let cos = libm::cos(rot);
++        let sin = libm::sin(rot);
+         let mut matrix = self.matrix.get();
+         matrix.a = (cos * value.unit()) as f32;
+         matrix.b = (sin * value.unit()) as f32;
+@@ -617,8 +617,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+         }
+ 
+         let skew = self.skew.get();
+-        let cos = f64::cos(rot + skew);
+-        let sin = f64::sin(rot + skew);
++        let cos = libm::cos(rot + skew);
++        let sin = libm::sin(rot + skew);
+         let mut matrix = self.matrix.get();
+         matrix.c = (-sin * value.unit()) as f32;
+         matrix.d = (cos * value.unit()) as f32;
+@@ -1763,8 +1763,8 @@ pub trait TDisplayObject<'gc>:
+         let prev_scale_x = self.scale_x().unit();
+         let prev_scale_y = self.scale_y().unit();
+         let rotation = self.rotation();
+-        let cos = f64::abs(f64::cos(rotation.into_radians()));
+-        let sin = f64::abs(f64::sin(rotation.into_radians()));
++        let cos = f64::abs(libm::cos(rotation.into_radians()));
++        let sin = f64::abs(libm::sin(rotation.into_radians()));
+         let mut new_scale_x = aspect_ratio * (cos * target_scale_x + sin * target_scale_y)
+             / ((cos + aspect_ratio * sin) * (aspect_ratio * cos + sin));
+         let mut new_scale_y =
+@@ -1810,8 +1810,8 @@ pub trait TDisplayObject<'gc>:
+         let prev_scale_x = self.scale_x().unit();
+         let prev_scale_y = self.scale_y().unit();
+         let rotation = self.rotation();
+-        let cos = f64::abs(f64::cos(rotation.into_radians()));
+-        let sin = f64::abs(f64::sin(rotation.into_radians()));
++        let cos = f64::abs(libm::cos(rotation.into_radians()));
++        let sin = f64::abs(libm::sin(rotation.into_radians()));
+         let mut new_scale_x =
+             (aspect_ratio * cos * prev_scale_x + sin * prev_scale_y) / (aspect_ratio * cos + sin);
+         let mut new_scale_y = aspect_ratio * (sin * target_scale_x + cos * target_scale_y)
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 2ff44500..8ccb5309 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -394,6 +394,7 @@ pub struct Player {
+ 
+     /// The instant at which the SWF was launched.
+     start_time: Instant,
++    virtual_time_ms: f64,
+ 
+     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
+     /// is raised. This defaults to 15 seconds but can be changed.
+@@ -507,32 +508,6 @@ impl Player {
+         });
+     }
+ 
+-    /// Get rough estimate of the max # of times we can update the frame.
+-    ///
+-    /// In some cases, we might want to update several times in a row.
+-    /// For example, if the game runs at 60FPS, but the host runs at 30FPS
+-    /// Or if for some reason the we miss a couple of frames.
+-    /// However, if the code is simply slow, this is the opposite of what we want;
+-    /// If run_frame() consistently takes say 100ms, we don't want `tick` to try to "catch up",
+-    /// as this will only make it worse.
+-    ///
+-    /// This rough heuristic manages this job; for example if average run_frame()
+-    /// takes more than 1/3 of frame_time, we shouldn't run it more than twice in a row.
+-    /// This logic is far from perfect, as it doesn't take into account
+-    /// that things like rendering also take time. But for now it's good enough.
+-    fn max_frames_per_tick(&self) -> u32 {
+-        const MAX_FRAMES_PER_TICK: u32 = 5;
+-
+-        if self.recent_run_frame_timings.is_empty() {
+-            5
+-        } else {
+-            let frame_time = self.frame_time(1000.0);
+-            let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
+-                / self.recent_run_frame_timings.len() as f64;
+-            ((frame_time / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
+-        }
+-    }
+-
+     fn add_frame_timing(&mut self, elapsed: f64) {
+         self.recent_run_frame_timings.push_back(elapsed);
+         if self.recent_run_frame_timings.len() >= 10 {
+@@ -560,6 +535,7 @@ impl Player {
+         }
+ 
+         self.frame_accumulator += dt;
++        self.virtual_time_ms += dt.as_millis();
+         let frame_duration = self.frame_duration();
+ 
+         // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+@@ -572,7 +548,7 @@ impl Player {
+             }
+         };
+ 
+-        let max_frames_per_tick = self.max_frames_per_tick();
++        let max_frames_per_tick = 5u32;
+         let mut frame = 0;
+ 
+         while frame < max_frames_per_tick
+@@ -2265,6 +2241,46 @@ impl Player {
+ 
+     /// Runs the closure `f` with an `UpdateContext`.
+     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
++    /// Digest of the simulated state: random sequence, virtual clock and the whole display tree.
++    ///
++    /// Two lockstep peers must agree on this value after every tick. It never touches the
++    /// renderer, so peers may skip rendering frames or use different GPUs.
++    pub fn sync_digest(&mut self) -> u64 {
++        fn mix(hash: &mut u64, value: u64) {
++            *hash = (*hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
++            *hash ^= *hash >> 29;
++        }
++        let mut hash = 0xcbf2_9ce4_8422_2325u64;
++        mix(&mut hash, self.virtual_time_ms.to_bits());
++        mix(&mut hash, self.frame_accumulator.as_millis().to_bits());
++        mix(&mut hash, self.frame_rate.to_bits());
++        self.mutate_with_update_context(|context| {
++            mix(&mut hash, u64::from(context.rng.state()));
++            let mut pending: Vec<DisplayObject<'_>> = vec![context.stage.into()];
++            while let Some(object) = pending.pop() {
++                let matrix = object.base().matrix();
++                mix(&mut hash, u64::from(object.id()));
++                mix(&mut hash, object.depth() as u64);
++                mix(&mut hash, u64::from(object.visible()));
++                for part in [matrix.a, matrix.b, matrix.c, matrix.d] {
++                    // `-0.0` and `0.0` place an object identically.
++                    mix(&mut hash, u64::from((part + 0.0).to_bits()));
++                }
++                mix(&mut hash, matrix.tx.get() as u64);
++                mix(&mut hash, matrix.ty.get() as u64);
++                if let Some(clip) = object.as_movie_clip() {
++                    mix(&mut hash, u64::from(clip.current_frame()));
++                }
++                if let Some(container) = object.as_container() {
++                    let before = pending.len();
++                    pending.extend(container.iter_render_list());
++                    mix(&mut hash, (pending.len() - before) as u64);
++                }
++            }
++        });
++        hash
++    }
++
+     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
+     where
+         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+@@ -2336,6 +2352,7 @@ impl Player {
+                 avm2,
+                 external_interface,
+                 start_time: this.start_time,
++                virtual_now: this.start_time + Duration::from_micros((this.virtual_time_ms * 1000.0) as u64),
+                 update_start: Instant::now(),
+                 max_execution_duration: this.max_execution_duration,
+                 focus_tracker: stage.focus_tracker(),
+@@ -3097,6 +3114,7 @@ impl PlayerBuilder {
+                 frame_accumulator: FloatDuration::ZERO,
+                 recent_run_frame_timings: VecDeque::with_capacity(10),
+                 start_time: Instant::now(),
++                virtual_time_ms: 0.0,
+                 time_offset: 0,
+                 time_til_next_timer: None,
+                 max_execution_duration: self.max_execution_duration,
+diff --git a/render/Cargo.toml b/render/Cargo.toml
+index f20fa440..1046956e 100644
+--- a/render/Cargo.toml
++++ b/render/Cargo.toml
+@@ -12,6 +12,7 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
++libm = "0.2.16"
+ byteorder = { workspace = true }
+ clap = { workspace = true, optional = true }
+ enum-map = { workspace = true }
+diff --git a/render/src/matrix.rs b/render/src/matrix.rs
+index 5475d6ef..0e7f5d32 100644
+--- a/render/src/matrix.rs
++++ b/render/src/matrix.rs
+@@ -74,11 +74,11 @@ impl Matrix {
+ 
+     pub fn rotate(angle: f32) -> Self {
+         Self {
+-            a: angle.cos(),
+-            c: -angle.sin(),
++            a: libm::cosf(angle),
++            c: -libm::sinf(angle),
+             tx: Twips::ZERO,
+-            b: angle.sin(),
+-            d: angle.cos(),
++            b: libm::sinf(angle),
++            d: libm::cosf(angle),
+             ty: Twips::ZERO,
+         }
+     }
+@@ -113,11 +113,11 @@ impl Matrix {
+         translate_y: Twips,
+     ) -> Self {
+         Self {
+-            a: rotation.cos() * scale_x,
+-            c: -rotation.sin() * scale_x,
++            a: libm::cosf(rotation) * scale_x,
++            c: -libm::sinf(rotation) * scale_x,
+             tx: translate_x,
+-            b: rotation.sin() * scale_y,
+-            d: rotation.cos() * scale_y,
++            b: libm::sinf(rotation) * scale_y,
++            d: libm::cosf(rotation) * scale_y,
+             ty: translate_y,
+         }
+     }
+diff --git a/render/src/shape_utils.rs b/render/src/shape_utils.rs
+index 2e12258b..a4021545 100644
+--- a/render/src/shape_utils.rs
++++ b/render/src/shape_utils.rs
+@@ -1189,11 +1189,11 @@ fn solve_cubic(a: f64, b: f64, c: f64, d: f64) -> SmallVec<[f64; 3]> {
+ 
+     // The discriminant determines the number of real roots.
+     if disc > 0.0 {
+-        let theta = f64::acos(q / (p * f64::sqrt(p)));
++        let theta = libm::acos(q / (p * f64::sqrt(p)));
+         let r = 2.0 * f64::sqrt(p);
+-        let t0 = r * f64::cos(theta / 3.0) - offset;
+-        let t1 = r * f64::cos((theta + 2.0 * std::f64::consts::PI) / 3.0) - offset;
+-        let t2 = r * f64::cos((theta + 4.0 * std::f64::consts::PI) / 3.0) - offset;
++        let t0 = r * libm::cos(theta / 3.0) - offset;
++        let t1 = r * libm::cos((theta + 2.0 * std::f64::consts::PI) / 3.0) - offset;
++        let t2 = r * libm::cos((theta + 4.0 * std::f64::consts::PI) / 3.0) - offset;
+         roots.extend([t0, t1, t2]);
+     } else {
+         let gamma1 = f64::cbrt(q + f64::sqrt(-disc));

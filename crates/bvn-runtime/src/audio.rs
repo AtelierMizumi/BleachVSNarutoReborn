@@ -283,17 +283,10 @@ impl RemoteAudioPlayer {
     }
 
     pub fn push_chunk(&self, chunk: &AudioChunkPacket) {
-        let src_channels = (chunk.channels as usize).max(1);
-        let src_frames = chunk.pcm_i16_le.len() / (2 * src_channels);
-        if src_frames == 0 || chunk.sample_rate == 0 {
+        let Some((src_channels, src_frames, dst_frames)) =
+            chunk_frame_counts(chunk, self.device_sample_rate)
+        else {
             return;
-        }
-
-        let dst_frames = if chunk.sample_rate == self.device_sample_rate {
-            src_frames
-        } else {
-            ((src_frames as u64 * self.device_sample_rate as u64) / chunk.sample_rate as u64)
-                .max(1) as usize
         };
 
         let Ok(mut st) = self.state.lock() else {
@@ -343,6 +336,24 @@ impl RemoteAudioPlayer {
             st.last_seq = None;
         }
     }
+}
+
+/// Validates a peer-supplied chunk and returns `(channels, source frames, output frames)`.
+///
+/// The peer controls every field, so the resampled size must be bounded before anything is
+/// allocated: a tiny `sample_rate` would otherwise expand a small packet into gigabytes.
+pub fn chunk_frame_counts(chunk: &AudioChunkPacket, device_rate: u32) -> Option<(usize, usize, usize)> {
+    let channels = chunk.channels as usize;
+    if !(8_000..=192_000).contains(&chunk.sample_rate) || !(1..=8).contains(&channels) {
+        return None;
+    }
+    let src_frames = chunk.pcm_i16_le.len() / (2 * channels);
+    // Host chunks are ~20 ms; anything beyond half a second is malformed.
+    if src_frames == 0 || src_frames > chunk.sample_rate as usize / 2 {
+        return None;
+    }
+    let dst = (src_frames as u64 * device_rate as u64 / chunk.sample_rate as u64).max(1);
+    Some((channels, src_frames, dst as usize))
 }
 
 fn fill_from_queue<T: Default + Copy, F: Fn(f32) -> T>(
