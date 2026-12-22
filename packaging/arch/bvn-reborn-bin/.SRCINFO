@@ -1,6 +1,6 @@
 pkgbase = bvn-reborn-bin
 	pkgdesc = Runs your copy of Bleach vs Naruto 3.3 with built-in online play (prebuilt binary)
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/AtelierMizumi/BleachVSNarutoReborn
 	install = bvn-reborn-bin.install
@@ -14,6 +14,7 @@ pkgbase = bvn-reborn-bin
 	depends = zstd
 	depends = vulkan-icd-loader
 	depends = libxkbcommon
+	depends = systemd-libs
 	optdepends = openssl: TLS support when built against Arch OpenSSL 4.x
 	optdepends = openssl-3: TLS compatibility if running an Ubuntu-built CI binary on Arch OpenSSL 4.x
 	optdepends = vulkan-driver: GPU Vulkan driver (vulkan-intel, vulkan-radeon, nvidia-utils)
@@ -24,7 +25,7 @@ pkgbase = bvn-reborn-bin
 	conflicts = bvn-reborn
 	options = !strip
 	options = !debug
-	source = bvn-reborn-v0.1.0-linux-x86_64.tar.gz::https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/download/v0.1.0/bvn-reborn-v0.1.0-linux-x86_64.tar.gz
-	sha256sums = e89c530ad1e7dd7049e9612500edeccc23b49578b35eb7420b988d92f24f9b23
+	source = bvn-reborn-v0.2.0-linux-x86_64.tar.gz::https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/download/v0.2.0/bvn-reborn-v0.2.0-linux-x86_64.tar.gz
+	sha256sums = SKIP
 
 pkgname = bvn-reborn-bin

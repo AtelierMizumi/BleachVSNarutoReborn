@@ -3,9 +3,13 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bvn_net::{NetCommand, NetEvent, P2pClient, P2pHost, PeerSession, validate_ticket};
+use bvn_net::{
+    NetCommand, NetError, NetEvent, NetworkTelemetry, P2pClient, P2pHost, PathKind, PeerSession,
+    validate_ticket,
+};
 use bvn_protocol::{
-    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, LockstepSession, PROTOCOL_VERSION,
+    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY, LockstepSession,
+    PROTOCOL_VERSION,
     PlayerRole, StepDecision, SyncStatus, TICK_RATE_HZ, recommended_delay,
 };
 use bvn_runtime::boot::{boot_input, boot_ticks};
@@ -38,7 +42,7 @@ struct LoadedSwf {
 enum PendingEvent {
     Bound { ticket: String },
     Connected(PeerSession),
-    Failed(String),
+    Failed(NetError),
 }
 
 struct PendingConnection {
@@ -192,7 +196,7 @@ impl<R: GameRuntime> OnlineController<R> {
                     };
                     let _ = tx.send(match result.await {
                         Ok(session) => PendingEvent::Connected(session),
-                        Err(err) => PendingEvent::Failed(err.to_string()),
+                        Err(err) => PendingEvent::Failed(err),
                     });
                 });
                 self.pending = Some(PendingConnection {
@@ -217,7 +221,7 @@ impl<R: GameRuntime> OnlineController<R> {
                 let task = self.tokio_rt.spawn(async move {
                     let _ = tx.send(match P2pClient::connect(&code).await {
                         Ok(session) => PendingEvent::Connected(session),
-                        Err(err) => PendingEvent::Failed(err.to_string()),
+                        Err(err) => PendingEvent::Failed(err),
                     });
                 });
                 self.pending = Some(PendingConnection {
@@ -310,7 +314,10 @@ impl<R: GameRuntime> OnlineController<R> {
             }
             PendingEvent::Failed(err) => {
                 self.pending = None;
-                self.end_online(Some(Notice::ConnectionFailed(err)));
+                self.end_online(Some(match err {
+                    NetError::VersionMismatch => Notice::VersionMismatch,
+                    err => Notice::ConnectionFailed(err.to_string()),
+                }));
             }
             PendingEvent::Connected(session) => {
                 self.pending = None;
@@ -437,12 +444,7 @@ impl<R: GameRuntime> OnlineController<R> {
         let epoch = room.epoch + 1;
         let rng_seed =
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
-        let telemetry = &self.overlay.telemetry;
-        let input_delay = if self.config.auto_delay {
-            recommended_delay(telemetry.rtt_ms, telemetry.jitter_ms)
-        } else {
-            self.config.input_delay
-        };
+        let input_delay = match_delay(&self.config, &self.overlay.telemetry);
         let start = ControlMessage::SessionStart {
             epoch,
             rng_seed,
@@ -602,8 +604,37 @@ impl<R: GameRuntime> OnlineController<R> {
     }
 }
 
+fn match_delay(config: &AppConfig, telemetry: &NetworkTelemetry) -> u8 {
+    if !config.auto_delay {
+        config.input_delay
+    } else if telemetry.path_kind == PathKind::Unknown {
+        // Nothing measured yet, so a reported ping of 0 ms means nothing.
+        DEFAULT_INPUT_DELAY
+    } else {
+        recommended_delay(telemetry.rtt_ms, telemetry.jitter_ms)
+    }
+}
+
 impl<R: GameRuntime> Drop for OnlineController<R> {
     fn drop(&mut self) {
         self.leave_room("closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unmeasured_link_gets_the_default_delay() {
+        let config = AppConfig::default();
+        let unmeasured = NetworkTelemetry::default();
+        assert_eq!(unmeasured.path_kind, PathKind::Unknown);
+        assert_eq!(match_delay(&config, &unmeasured), DEFAULT_INPUT_DELAY);
+        let measured =
+            NetworkTelemetry { path_kind: PathKind::Direct, rtt_ms: 80, ..Default::default() };
+        assert_eq!(match_delay(&config, &measured), recommended_delay(80, measured.jitter_ms));
+        let fixed = AppConfig { auto_delay: false, input_delay: 6, ..config };
+        assert_eq!(match_delay(&fixed, &measured), 6);
     }
 }

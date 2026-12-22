@@ -654,7 +654,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bvn-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -684,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "bvn-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bvn-protocol",
  "iroh",
@@ -696,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "bvn-protocol"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "bvn-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bvn-protocol",

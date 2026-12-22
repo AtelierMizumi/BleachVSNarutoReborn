@@ -87,7 +87,7 @@ if ($Version -eq "latest") {
         $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
         $Version = $Release.tag_name
         if ([string]::IsNullOrWhiteSpace($Version)) {
-            throw "Could not resolve latest release tag. Pass -Version v0.1.0 explicitly."
+            throw "Could not resolve latest release tag. Pass -Version v0.2.0 explicitly."
         }
     }
 }

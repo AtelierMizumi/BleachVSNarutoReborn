@@ -59,7 +59,7 @@ Prebuilt binaries dynamically link standard Vulkan/Wayland/X11/ALSA libraries. M
 - **Ubuntu / Debian:**
   ```bash
   sudo apt-get update && sudo apt-get install -y \
-    libasound2t64 libxkbcommon0 libwayland-client0 libvulkan1 libx11-6
+    libasound2t64 libudev1 libxkbcommon0 libwayland-client0 libvulkan1 libx11-6
   ```
 - **Fedora:**
   ```bash
@@ -71,8 +71,8 @@ Prebuilt binaries dynamically link standard Vulkan/Wayland/X11/ALSA libraries. M
 1. Download `bvn-reborn-vX.Y.Z-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases).
 2. Extract and run:
    ```bash
-   tar -xzf bvn-reborn-v0.1.0-linux-x86_64.tar.gz
-   cd bvn-reborn-v0.1.0-linux-x86_64
+   tar -xzf bvn-reborn-v0.2.0-linux-x86_64.tar.gz
+   cd bvn-reborn-v0.2.0-linux-x86_64
    ./bvn-reborn
    ```
 

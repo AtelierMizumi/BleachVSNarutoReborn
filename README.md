@@ -68,7 +68,7 @@ cargo run --release -p bvn-runtime --example sync_probe -- assets/game.swf tests
   ```bash
   sudo apt-get install -y \
     libasound2-dev libxkbcommon-dev libwayland-dev libvulkan-dev \
-    libx11-dev libxcursor-dev libxi-dev libxrandr-dev libssl-dev pkg-config
+    libx11-dev libxcursor-dev libxi-dev libxrandr-dev libssl-dev libudev-dev pkg-config
   ```
 
 ### Test, Lint & Build

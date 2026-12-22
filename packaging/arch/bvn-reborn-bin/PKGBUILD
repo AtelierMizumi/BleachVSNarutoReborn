@@ -2,7 +2,7 @@
 # Note: Run `updpkgsums` if the release archive on GitHub Releases is republished.
 
 pkgname=bvn-reborn-bin
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Runs your copy of Bleach vs Naruto 3.3 with built-in online play (prebuilt binary)"
 arch=('x86_64')
@@ -17,6 +17,7 @@ depends=(
   'zstd'
   'vulkan-icd-loader'
   'libxkbcommon'
+  'systemd-libs'
 )
 optdepends=(
   'openssl: TLS support when built against Arch OpenSSL 4.x'
@@ -31,7 +32,8 @@ conflicts=('bvn-reborn')
 options=('!strip' '!debug')
 install=bvn-reborn-bin.install
 source=("bvn-reborn-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/bvn-reborn-v${pkgver}-linux-x86_64.tar.gz")
-sha256sums=('e89c530ad1e7dd7049e9612500edeccc23b49578b35eb7420b988d92f24f9b23')
+# Run `updpkgsums` once the v0.2.0 release exists.
+sha256sums=('SKIP')
 
 package() {
   cd "bvn-reborn-v${pkgver}-linux-x86_64"

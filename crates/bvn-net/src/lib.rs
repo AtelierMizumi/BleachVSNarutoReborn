@@ -28,6 +28,8 @@ const DATAGRAM_KIND_LOCKSTEP: u8 = 0x01;
 
 #[derive(Debug, Error)]
 pub enum NetError {
+    #[error("the other computer runs a different version of this app")]
+    VersionMismatch,
     #[error("invalid room ticket: {0}")]
     InvalidTicket(String),
     #[error("failed to bind iroh endpoint: {0}")]
@@ -381,16 +383,22 @@ impl P2pHost {
     }
 
     pub async fn accept(mut self) -> Result<PeerSession, NetError> {
-        let incoming = self
+        let endpoint = self
             .endpoint
             .get()
-            .ok_or_else(|| NetError::Accept("endpoint already closed".into()))?
-            .accept()
-            .await
-            .ok_or_else(|| NetError::Accept("endpoint closed before accept".into()))?;
-        let conn = incoming
-            .await
-            .map_err(|e| NetError::Accept(e.to_string()))?;
+            .ok_or_else(|| NetError::Accept("endpoint already closed".into()))?;
+        // The room stays open when a visitor fails to connect, for example with an old app version.
+        let conn = loop {
+            let incoming = endpoint
+                .accept()
+                .await
+                .ok_or_else(|| NetError::Accept("endpoint closed before accept".into()))?;
+            match tokio::time::timeout(CONNECT_TIMEOUT, incoming).await {
+                Ok(Ok(conn)) => break conn,
+                Ok(Err(err)) => tracing::warn!("a visitor could not connect: {err}"),
+                Err(_) => tracing::warn!("a visitor took too long to connect"),
+            }
+        };
         tracing::info!(remote_id = %conn.remote_id(), "incoming P2P peer accepted");
 
         let (mut ctrl_send, ctrl_recv) = conn
@@ -426,6 +434,12 @@ pub fn validate_ticket(ticket_str: &str) -> Result<(), NetError> {
     EndpointTicket::decode_string(&cleaned)
         .map(|_| ())
         .map_err(|e| NetError::InvalidTicket(e.to_string()))
+}
+
+/// The protocol name carries the app's protocol version, so TLS rejects other versions itself.
+/// iroh does not expose that alert (number 120) as a typed error.
+fn is_alpn_rejection(details: &str) -> bool {
+    details.contains("error 120:")
 }
 
 /// Client connector parsing a Host's `EndpointTicket` Room Code.
@@ -476,7 +490,15 @@ impl P2pClient {
                     CONNECT_TIMEOUT.as_secs()
                 ))
             })?
-            .map_err(|e| NetError::Connect(e.to_string()))?;
+            .map_err(|e| {
+                let details = format!("{e:?}");
+                tracing::warn!("could not connect: {details}");
+                if is_alpn_rejection(&details) {
+                    NetError::VersionMismatch
+                } else {
+                    NetError::Connect(e.to_string())
+                }
+            })?;
 
         let (ctrl_send, mut ctrl_recv) = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.accept_bi())
             .await
@@ -486,7 +508,15 @@ impl P2pClient {
                     HANDSHAKE_TIMEOUT.as_secs()
                 ))
             })?
-            .map_err(|e| NetError::Connect(e.to_string()))?;
+            .map_err(|e| {
+                let details = format!("{e:?}");
+                tracing::warn!("could not connect: {details}");
+                if is_alpn_rejection(&details) {
+                    NetError::VersionMismatch
+                } else {
+                    NetError::Connect(e.to_string())
+                }
+            })?;
 
         let mut kind = [0u8; 1];
         tokio::time::timeout(HANDSHAKE_TIMEOUT, ctrl_recv.read_exact(&mut kind))

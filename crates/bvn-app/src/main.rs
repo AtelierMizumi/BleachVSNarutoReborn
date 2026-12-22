@@ -44,6 +44,11 @@ struct CliArgs {
     debug: bool,
 }
 
+/// Windows runs its own message loop while a window is dragged or resized, during which winit never
+/// reaches `about_to_wait`. Only user events still arrive, so they keep an online match going.
+#[derive(Debug)]
+struct Heartbeat;
+
 struct GpuState {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -252,6 +257,17 @@ impl AppRunner {
             ),
         });
         Ok(())
+    }
+
+    /// Ticks do not wait for redraws: compositors stop redrawing hidden windows, and a match must
+    /// keep running for the other player when this window is covered.
+    fn run_due_ticks(&mut self) {
+        if Instant::now() >= self.next_tick() {
+            self.step_simulation();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
     }
 
     fn next_tick(&self) -> Instant {
@@ -583,7 +599,7 @@ impl AppRunner {
     }
 }
 
-impl ApplicationHandler for AppRunner {
+impl ApplicationHandler<Heartbeat> for AppRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none()
             && let Err(err) = self.init_gpu(event_loop)
@@ -713,15 +729,12 @@ impl ApplicationHandler for AppRunner {
         }
     }
 
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Heartbeat) {
+        self.run_due_ticks();
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Ticks do not wait for redraws: compositors stop redrawing hidden windows, and a match must
-        // keep running for the other player when this window is covered.
-        if Instant::now() >= self.next_tick() {
-            self.step_simulation();
-            if let Some(gpu) = &self.gpu {
-                gpu.window.request_redraw();
-            }
-        }
+        self.run_due_ticks();
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick()));
     }
 }
@@ -830,7 +843,15 @@ fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(build_log_filter(cli.debug))
         .init();
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<Heartbeat>::with_user_event().build()?;
+    if cfg!(windows) {
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while proxy.send_event(Heartbeat).is_ok() {
+                std::thread::sleep(FIXED_DT / 2);
+            }
+        });
+    }
     let mut app = AppRunner::new(cli)?;
     event_loop.run_app(&mut app)?;
     Ok(())

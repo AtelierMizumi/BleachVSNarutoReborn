@@ -19,6 +19,14 @@ const BAD: Color32 = Color32::from_rgb(255, 128, 110);
 
 const PANEL_SIZE: Vec2 = Vec2::new(540.0, 400.0);
 
+/// Up and down move out of single-line text fields; a gamepad has no other way out.
+const ARROWS_LEAVE: egui::EventFilter = egui::EventFilter {
+    tab: false,
+    horizontal_arrows: true,
+    vertical_arrows: false,
+    escape: false,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayTab {
     #[default]
@@ -384,6 +392,7 @@ fn draw_play(
             }
             ui.horizontal(|ui| {
                 let field = egui::TextEdit::singleline(&mut state.room_code_input)
+                    .event_filter(ARROWS_LEAVE)
                     .hint_text(tr(lang, "Hoặc gõ mã phòng vào đây", "Or type the room code here"))
                     .desired_width(360.0)
                     .margin(Margin::symmetric(10, 8));
@@ -414,7 +423,7 @@ fn draw_play(
                 "Copy the code and send it to your friend. Keep this window open while you wait.",
             ));
             let mut shown = ticket.as_str();
-            ui.add(egui::TextEdit::singleline(&mut shown).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
+            ui.add(egui::TextEdit::singleline(&mut shown).event_filter(ARROWS_LEAVE).desired_width(f32::INFINITY).margin(Margin::symmetric(10, 8)));
             ui.horizontal(|ui| {
                 let label = if state.copied {
                     tr(lang, "Đã sao chép", "Copied")
@@ -448,7 +457,18 @@ fn draw_play(
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if primary(ui, tr(lang, "Đấu lại", "Rematch")).clicked() {
+                // Confirming right away must never wipe a running match, so going back is the default.
+                let stopped = state.notice == Some(Notice::Desync);
+                let rematch = tr(lang, "Đấu lại", "Rematch");
+                let rematch = if stopped {
+                    primary(ui, rematch)
+                } else {
+                    if primary(ui, tr(lang, "Đánh tiếp", "Keep fighting")).clicked() {
+                        state.menu_open = false;
+                    }
+                    ui.button(rematch)
+                };
+                if rematch.clicked() {
                     actions.push(OverlayAction::Rematch);
                 }
                 if ui.button(tr(lang, "Rời phòng", "Leave room")).clicked() {

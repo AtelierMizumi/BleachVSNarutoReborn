@@ -81,7 +81,29 @@ fn can_reach(phase: OverlayPhase, wanted: &OverlayAction) -> bool {
 #[test]
 fn confirm_alone_does_the_main_thing_on_each_screen() {
     assert_eq!(Menu::reachable(&OverlayPhase::Offline, &[]), [OverlayAction::HostRoom]);
-    assert_eq!(Menu::reachable(&OverlayPhase::Playing, &[]), [OverlayAction::Rematch]);
+}
+
+/// Players open this menu mid-fight while still mashing buttons; that must not wipe the match.
+#[test]
+fn confirm_alone_never_restarts_a_running_match() {
+    let mut menu = Menu::open(OverlayPhase::Playing);
+    assert_eq!(menu.press(Key::Enter), []);
+    assert!(!menu.state.menu_open, "the default choice goes back to the fight");
+    assert!(can_reach(OverlayPhase::Playing, &OverlayAction::Rematch));
+}
+
+#[test]
+fn arrows_leave_the_room_code_field() {
+    let mut menu = Menu::open(OverlayPhase::Offline);
+    let mut reached = Vec::new();
+    for _ in 0..6 {
+        menu.press(Key::ArrowDown);
+        let focused = menu.ctx.memory(|memory| memory.focused());
+        reached.push(focused);
+    }
+    // Create room -> paste -> code field -> change game file, which sits below the field.
+    let actions = menu.press(Key::Enter);
+    assert_eq!(actions, [OverlayAction::PickSwf], "{reached:?}");
 }
 
 #[test]

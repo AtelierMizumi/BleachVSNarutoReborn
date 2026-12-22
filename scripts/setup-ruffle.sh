@@ -14,6 +14,8 @@ mkdir -p "$DIR"
 [ -d "$DIR/.git" ] || git -C "$DIR" init -q
 # Windows Git would otherwise rewrite line endings and the patches would not apply.
 git -C "$DIR" config core.autocrlf false
+# Some Ruffle test paths exceed the 260 characters Windows allows by default.
+git -C "$DIR" config core.longpaths true
 git -C "$DIR" fetch -q --depth 1 "$URL" "$REV"
 git -C "$DIR" checkout -q -f "$REV"
 for p in patches/ruffle/*.patch; do git -C "$DIR" apply --whitespace=nowarn "../../$p"; done

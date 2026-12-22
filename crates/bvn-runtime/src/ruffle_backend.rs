@@ -17,7 +17,7 @@ use ruffle_core::events::{
 use ruffle_core::swf::Color;
 use ruffle_core::tag_utils::SwfMovieData;
 use ruffle_core::font::{DefaultFont, FontFileData};
-use ruffle_core::{FloatDuration, Player, PlayerBuilder, TickMode};
+use ruffle_core::{FloatDuration, LoadBehavior, Player, PlayerBuilder, TickMode};
 use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
 use ruffle_render::backend::null::NullRenderer;
 use ruffle_render::backend::{
@@ -816,6 +816,8 @@ impl RuffleRuntime {
             .with_letterbox(Letterbox::On)
             .with_default_font(true)
             .with_autoplay(true)
+            // Streaming loads as much per frame as the clock allows, which differs between computers.
+            .with_load_behavior(LoadBehavior::Blocking)
             .with_max_execution_duration(std::time::Duration::MAX);
 
         match &self.backend_kind {

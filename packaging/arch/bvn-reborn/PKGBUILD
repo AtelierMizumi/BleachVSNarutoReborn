@@ -1,7 +1,7 @@
 # Maintainer: AtelierMizumi <https://github.com/AtelierMizumi>
 
 pkgname=bvn-reborn
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Runs your copy of Bleach vs Naruto 3.3 with built-in online play"
 arch=('x86_64')
@@ -17,6 +17,7 @@ depends=(
   'zstd'
   'vulkan-icd-loader'
   'libxkbcommon'
+  'systemd-libs'
 )
 makedepends=(
   'cargo'
@@ -40,7 +41,8 @@ conflicts=('bvn-reborn-bin')
 options=('!lto')
 install=bvn-reborn.install
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('cebdb3f7019409a0eaaad0f614292630b8f5087580f7231cb67246969ecaff06')
+# Run `updpkgsums` once the v0.2.0 release exists.
+sha256sums=('SKIP')
 
 prepare() {
   cd "BleachVSNarutoReborn-${pkgver}"

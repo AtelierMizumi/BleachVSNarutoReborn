@@ -181,3 +181,43 @@ fn history_of(masks: &[u16]) -> [u16; bvn_protocol::INPUT_HISTORY_LEN] {
     out[..masks.len()].copy_from_slice(masks);
     out
 }
+
+async fn endpoint_speaking(alpn: &[u8]) -> iroh::Endpoint {
+    iroh::Endpoint::builder(iroh::endpoint::presets::N0)
+        .alpns(vec![alpn.to_vec()])
+        .bind()
+        .await
+        .expect("bind")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_visitor_does_not_close_the_room() {
+    let host = P2pHost::bind().await.expect("bind host");
+    let ticket = host.ticket();
+    let accept_task = tokio::spawn(async move { host.accept().await });
+
+    let old_app = endpoint_speaking(b"bvn-reborn/1").await;
+    let address = <iroh_tickets::endpoint::EndpointTicket as iroh_tickets::Ticket>::decode_string(&ticket)
+        .unwrap()
+        .endpoint_addr()
+        .clone();
+    assert!(old_app.connect(address, b"bvn-reborn/1").await.is_err());
+
+    let _client = P2pClient::connect(&ticket).await.expect("the room is still open");
+    accept_task.await.unwrap().expect("host accepts the second visitor");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_another_app_version_is_reported_as_such() {
+    let old_host = endpoint_speaking(b"bvn-reborn/1").await;
+    old_host.online().await;
+    let ticket = iroh_tickets::Ticket::encode_string(&iroh_tickets::endpoint::EndpointTicket::new(old_host.addr()));
+    let accept = tokio::spawn(async move {
+        if let Some(incoming) = old_host.accept().await {
+            let _ = incoming.await;
+        }
+    });
+    let result = P2pClient::connect(&ticket).await.map(|_| ());
+    assert!(matches!(result, Err(NetError::VersionMismatch)), "{result:?}");
+    accept.abort();
+}

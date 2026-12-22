@@ -151,7 +151,7 @@ resolve_latest_tag() {
   local api_url="https://api.github.com/repos/${REPO}/releases/latest"
   local json
   json="$(curl -fsSL -H "Accept: application/vnd.github+json" "${api_url}")" \
-    || die "Failed to query latest release from GitHub API (${api_url}). Try passing --version v0.1.0."
+    || die "Failed to query latest release from GitHub API (${api_url}). Try passing --version v0.2.0."
   local tag
   tag="$(printf '%s\n' "${json}" | grep -m1 '"tag_name"' | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/')"
   [[ -n "${tag}" ]] || die "Could not parse tag_name from GitHub API response. Pass --version <tag> explicitly."
