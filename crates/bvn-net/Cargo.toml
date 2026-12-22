@@ -6,13 +6,9 @@ version.workspace = true
 license.workspace = true
 
 [dependencies]
-blake3.workspace = true
 bvn-protocol = { path = "../bvn-protocol" }
 iroh.workspace = true
 iroh-tickets.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

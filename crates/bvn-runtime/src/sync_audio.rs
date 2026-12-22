@@ -53,7 +53,7 @@ impl SyncAudioBackend {
         match open_output() {
             Ok(backend) => backend,
             Err(err) => {
-                tracing::warn!("no audio output ({err}); online match continues silently");
+                tracing::warn!("no audio output ({err}); playing silently");
                 Self::silent(AudioMixer::new(2, 48_000))
             }
         }
@@ -199,7 +199,7 @@ impl AudioBackend for SyncAudioBackend {
         Some([0.0, 0.0])
     }
 
-    /// Called once per `Player::tick`, which the online runtime drives at a fixed 60 Hz.
+    /// Called once per `Player::tick`, which the runtime drives at a fixed 60 Hz.
     fn tick(&mut self) {
         self.tick += 1;
         // The output side may finish earlier or later; drop whatever the game considers over.

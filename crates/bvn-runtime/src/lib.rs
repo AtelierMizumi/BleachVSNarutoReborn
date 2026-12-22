@@ -1,13 +1,10 @@
-pub mod audio;
 pub mod input;
 pub mod ruffle_backend;
-pub mod stream_codec;
 pub mod sync_audio;
 
 use bvn_protocol::BvnInputMask;
 use thiserror::Error;
 
-pub use audio::{AudioTap, RemoteAudioPlayer, TeeCpalAudioBackend};
 pub use input::{InputRemapper, KeyAction, KeyBindingSet, KeyEventDiff, LogicalKey};
 pub use ruffle_backend::{FrameCaptureSender, RenderQuality, RuffleRuntime};
 
@@ -25,8 +22,6 @@ pub enum RuntimeError {
     Renderer(String),
     #[error("audio initialization error: {0}")]
     Audio(String),
-    #[error("video codec error: {0}")]
-    Codec(String),
     #[error("no SWF movie loaded")]
     NotLoaded,
 }
@@ -40,7 +35,6 @@ pub trait GameRuntime {
     fn tick_fixed(&mut self);
     fn state_digest(&self) -> u64;
     fn release_all_inputs(&mut self);
-    fn enable_frame_capture(&self, _tx: Option<FrameCaptureSender>) {}
     fn set_quality(&mut self, _quality: RenderQuality) {}
     fn set_viewport_size(&mut self, _width: u32, _height: u32) {}
 }

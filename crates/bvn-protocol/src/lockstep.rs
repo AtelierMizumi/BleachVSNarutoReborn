@@ -7,6 +7,11 @@ use crate::wire::{
     STALL_TIMEOUT_MS,
 };
 
+/// Furthest future frame accepted from the peer.
+const MAX_LEAD: u32 = 4 * MAX_INPUT_DELAY as u32;
+/// Furthest future checksum accepted from the peer.
+const CHECKSUM_WINDOW: u32 = 600;
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockstepError {
     #[error("input delay {0} out of valid range {MIN_INPUT_DELAY}..={MAX_INPUT_DELAY}")]
@@ -120,7 +125,7 @@ impl LockstepSession {
     }
 
     /// Records the local input for `next_local_target_frame()` and produces a
-    /// redundant 4-frame datagram ready for transmission.
+    /// redundant datagram ready for transmission.
     pub fn submit_local_input(&mut self, input: BvnInputMask) -> InputDatagram {
         let sanitized = BvnInputMask::from_bits_truncate(input.bits());
         let target = self.next_local_target;
@@ -149,7 +154,7 @@ impl LockstepSession {
     }
 
     /// Ingests a remote datagram, recovering any missing unconsumed frames from
-    /// its redundant 4-frame history while ignoring mismatched epochs or stale entries.
+    /// its redundant history while ignoring mismatched epochs or stale entries.
     pub fn ingest_remote_datagram(&mut self, datagram: InputDatagram) {
         if datagram.epoch != self.epoch {
             return;
@@ -158,7 +163,8 @@ impl LockstepSession {
             let Some(frame) = datagram.latest_frame.checked_sub(offset as u32) else {
                 continue;
             };
-            if frame < self.current_frame {
+            // The peer can never be legitimately further ahead; do not let it grow our memory.
+            if frame < self.current_frame || frame > self.current_frame.saturating_add(MAX_LEAD) {
                 continue;
             }
             self.remote_inputs
@@ -207,7 +213,7 @@ impl LockstepSession {
     }
 
     pub fn record_remote_checksum(&mut self, epoch: u32, frame: u32, digest: u64) -> SyncStatus {
-        if epoch != self.epoch {
+        if epoch != self.epoch || frame > self.current_frame.saturating_add(CHECKSUM_WINDOW) {
             return SyncStatus::Ok;
         }
         self.remote_checksums.insert(frame, digest);
@@ -267,4 +273,12 @@ fn validate_delay(delay: u8) -> Result<(), LockstepError> {
         return Err(LockstepError::InvalidDelay(delay));
     }
     Ok(())
+}
+
+/// Smallest input delay that lets an input reach the peer before its frame is due:
+/// one-way latency plus jitter, rounded up to whole ticks, plus one tick of scheduling slack.
+pub fn recommended_delay(rtt_ms: u32, jitter_ms: u32) -> u8 {
+    let one_way_ms = f64::from(rtt_ms) / 2.0 + f64::from(jitter_ms);
+    let ticks = (one_way_ms * 60.0 / 1000.0).ceil() as u32 + 1;
+    ticks.clamp(u32::from(MIN_INPUT_DELAY), u32::from(MAX_INPUT_DELAY)) as u8
 }

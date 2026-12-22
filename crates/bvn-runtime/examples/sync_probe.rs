@@ -17,7 +17,6 @@ use std::time::{Duration, Instant};
 use bvn_protocol::BvnInputMask as Mask;
 use bvn_runtime::ruffle_backend::RuffleRuntime;
 use bvn_runtime::{GameRuntime, RuntimeMode};
-use ruffle_core::backend::audio::NullAudioBackend;
 use ruffle_render_wgpu::backend::{create_wgpu_instance, request_adapter_and_device};
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::wgpu;
@@ -148,9 +147,7 @@ fn main() {
         .expect("no GPU adapter");
     eprintln!("gpu: {}", adapter.get_info().name);
     let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
-    let mut runtime = RuffleRuntime::new_wgpu(descriptors, 800, 600, None, || {
-        Box::new(NullAudioBackend::new())
-    })
+    let mut runtime = RuffleRuntime::new_wgpu(descriptors, 800, 600, None)
     .unwrap();
     runtime.load_swf(&swf, RuntimeMode::Online { rng_seed: 42 }).unwrap();
 
@@ -171,6 +168,16 @@ fn main() {
             runtime.render_frame();
         }
         timings.push(start.elapsed().as_secs_f64() * 1000.0);
+        if tick % 1200 == 0 {
+            if std::env::var("BVN_ORPHANS").is_ok() {
+                let v = runtime.player().unwrap().lock().unwrap().debug_orphans();
+                eprintln!("orphan kinds {} total {}", v.len(), v.iter().filter(|x| !x.0.starts_with("NODES")).map(|x| x.1).sum::<usize>());
+                for (k, n) in v.iter().take(120) { eprintln!("   {n:6} {k}"); }
+            }
+            let mut recent = timings[timings.len() - 1200..].to_vec();
+            recent.sort_by(f64::total_cmp);
+            eprintln!("tick {tick}: p50 {:.2} p98 {:.2} max {:.2} ms", recent[600], recent[1176], recent[1199]);
+        }
         let fps = runtime.player().unwrap().lock().unwrap().frame_rate();
         if fps != last_fps {
             eprintln!("tick {tick}: game switched to {fps} fps");

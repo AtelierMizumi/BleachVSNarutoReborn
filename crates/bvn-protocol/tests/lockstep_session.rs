@@ -124,7 +124,7 @@ fn ignore_duplicate_and_stale_datagrams() {
     let pkt = InputDatagram {
         epoch: 0,
         latest_frame: 3,
-        history: [BvnInputMask::JUMP.bits(), 0, 0, 0],
+        history: history_of(&[BvnInputMask::JUMP.bits(), 0, 0, 0]),
     };
     host.ingest_remote_datagram(pkt);
     assert!(matches!(
@@ -137,7 +137,7 @@ fn ignore_duplicate_and_stale_datagrams() {
     host.ingest_remote_datagram(InputDatagram {
         epoch: 0,
         latest_frame: 2,
-        history: [BvnInputMask::ULTIMATE.bits(), 0, 0, 0],
+        history: history_of(&[BvnInputMask::ULTIMATE.bits(), 0, 0, 0]),
     });
 
     // Must not step frame 3 again or step frame 4 without frame 4 local+remote inputs
@@ -205,7 +205,7 @@ fn ignores_stale_epoch_datagram_and_checksum_after_reset() {
     host.ingest_remote_datagram(InputDatagram {
         epoch: 1,
         latest_frame: 3,
-        history: [BvnInputMask::JUMP.bits(), 0, 0, 0],
+        history: history_of(&[BvnInputMask::JUMP.bits(), 0, 0, 0]),
     });
     assert_eq!(host.advance_if_ready(10), StepDecision::WaitForRemote);
 
@@ -228,4 +228,58 @@ fn can_submit_local_input_caps_ahead_window_during_stall() {
     let last = host.submit_local_input(BvnInputMask::ATTACK); // 5
     assert!(!host.can_submit_local_input());
     assert_eq!(host.latest_local_datagram(), Some(last));
+}
+
+/// Runs two peers over a link that drops everything between `outage` ticks, then recovers.
+fn frames_reached_after_outage(delay: u8, outage: std::ops::Range<u64>) -> (u32, u32) {
+    let mut host = LockstepSession::new(PlayerRole::HostP1, delay).unwrap();
+    let mut guest = LockstepSession::new(PlayerRole::GuestP2, delay).unwrap();
+    for tick in 0..400u64 {
+        let up = !outage.contains(&tick);
+        for (from_host, held) in [(true, BvnInputMask::LEFT), (false, BvnInputMask::RIGHT)] {
+            let (tx, rx) =
+                if from_host { (&mut host, &mut guest) } else { (&mut guest, &mut host) };
+            if tx.can_submit_local_input() {
+                tx.submit_local_input(held);
+            }
+            // Like the app: the newest datagram is repeated every tick, stalled or not.
+            if up && let Some(pkt) = tx.latest_local_datagram() {
+                rx.ingest_remote_datagram(pkt);
+            }
+        }
+        host.advance_if_ready(tick * 16);
+        // The guest starts late, so the host is as far ahead as lockstep allows.
+        if tick >= 20 {
+            guest.advance_if_ready(tick * 16);
+        }
+    }
+    (host.current_frame(), guest.current_frame())
+}
+
+#[test]
+fn recovers_from_a_long_burst_of_lost_packets_at_every_delay() {
+    for delay in MIN_INPUT_DELAY..=MAX_INPUT_DELAY {
+        for start in [3, 21, 100] {
+            let (host, guest) = frames_reached_after_outage(delay, start..start + 60);
+            assert!(host > 250 && guest > 250, "delay {delay} start {start}: {host}/{guest}");
+        }
+    }
+}
+
+#[test]
+fn recommended_delay_covers_the_measured_link() {
+    use bvn_protocol::lockstep::recommended_delay;
+    assert_eq!(recommended_delay(0, 0), 1);
+    assert_eq!(recommended_delay(30, 0), 2);
+    assert_eq!(recommended_delay(60, 0), 3);
+    assert_eq!(recommended_delay(60, 10), 4);
+    assert_eq!(recommended_delay(100, 0), 4);
+    assert_eq!(recommended_delay(5000, 500), MAX_INPUT_DELAY);
+}
+
+/// Pads the given newest-first masks to a full datagram history.
+fn history_of(masks: &[u16]) -> [u16; bvn_protocol::INPUT_HISTORY_LEN] {
+    let mut out = [0; bvn_protocol::INPUT_HISTORY_LEN];
+    out[..masks.len()].copy_from_slice(masks);
+    out
 }

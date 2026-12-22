@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use bvn_protocol::BvnInputMask;
 use chrono::{DateTime, FixedOffset, TimeZone};
-use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
+use ruffle_core::backend::audio::NullAudioBackend;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::storage::{MemoryStorageBackend, StorageBackend};
 use ruffle_core::config::Letterbox;
@@ -38,6 +38,7 @@ use ruffle_render_wgpu::utils::BufferDimensions;
 use ruffle_render_wgpu::wgpu;
 use serde::{Deserialize, Serialize};
 
+use crate::sync_audio::SyncAudioBackend;
 use crate::input::{InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey};
 use crate::{GameRuntime, RuntimeError, RuntimeMode};
 
@@ -594,7 +595,6 @@ enum BackendKind {
         descriptors: Arc<Descriptors>,
         shared_target: SharedTexture,
         capture_tx: SharedCaptureSlot,
-        audio_factory: Box<dyn Fn() -> Box<dyn AudioBackend> + Send>,
     },
 }
 
@@ -635,16 +635,12 @@ impl RuffleRuntime {
         }
     }
 
-    pub fn new_wgpu<F>(
+    pub fn new_wgpu(
         descriptors: Arc<Descriptors>,
         viewport_w: u32,
         viewport_h: u32,
         offline_storage_dir: Option<PathBuf>,
-        audio_factory: F,
-    ) -> Result<Self, RuntimeError>
-    where
-        F: Fn() -> Box<dyn AudioBackend> + Send + 'static,
-    {
+    ) -> Result<Self, RuntimeError> {
         let w = viewport_w.max(1);
         let h = viewport_h.max(1);
         let capture_tx: SharedCaptureSlot = Arc::new(Mutex::new(None));
@@ -658,7 +654,6 @@ impl RuffleRuntime {
                 descriptors,
                 shared_target,
                 capture_tx,
-                audio_factory: Box::new(audio_factory),
             },
             player: None,
             swf_bytes: None,
@@ -834,7 +829,6 @@ impl RuffleRuntime {
                 descriptors,
                 shared_target,
                 capture_tx,
-                audio_factory,
             } => {
                 let next_gen = shared_target
                     .lock()
@@ -863,12 +857,7 @@ impl RuffleRuntime {
                     .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
                 builder = builder
                     .with_renderer(wgpu_backend)
-                    .with_boxed_audio(match mode {
-                        RuntimeMode::Offline => audio_factory(),
-                        RuntimeMode::Online { .. } => {
-                            Box::new(crate::sync_audio::SyncAudioBackend::open_default())
-                        }
-                    });
+                    .with_audio(SyncAudioBackend::open_default());
             }
         }
 
@@ -891,6 +880,11 @@ impl RuffleRuntime {
         }
 
         let player = builder.build();
+        if let Ok(mut guard) = player.lock()
+        {
+            let interval = std::env::var("BVN_GC").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+            guard.set_gc_interval(Some(interval));
+        }
         self.player = Some(player);
         self.online = matches!(mode, RuntimeMode::Online { .. });
         self.tick_count = 0;
@@ -963,10 +957,6 @@ impl GameRuntime for RuffleRuntime {
     fn release_all_inputs(&mut self) {
         let diffs = self.remapper.release_all();
         self.apply_diffs(diffs);
-    }
-
-    fn enable_frame_capture(&self, tx: Option<FrameCaptureSender>) {
-        RuffleRuntime::enable_frame_capture(self, tx);
     }
 
     fn set_quality(&mut self, quality: RenderQuality) {

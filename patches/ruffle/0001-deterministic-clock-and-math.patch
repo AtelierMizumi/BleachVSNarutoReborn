@@ -127,6 +127,209 @@ index 183337a3..ecf9fd9d 100644
              if available_digits < 0.0 { "-" } else { "+" },
              available_digits.abs()
          )
+diff --git a/core/src/avm2/method.rs b/core/src/avm2/method.rs
+index 9838a5db..1d8ef2b4 100644
+--- a/core/src/avm2/method.rs
++++ b/core/src/avm2/method.rs
+@@ -7,9 +7,9 @@ use crate::avm2::error::{
+     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
+ };
+ use crate::avm2::function::FunctionArgs;
+-use crate::avm2::object::{ClassObject, FunctionObject};
++use crate::avm2::object::{ClassObject, FunctionObject, FunctionObjectWeak};
+ use crate::avm2::script::TranslationUnit;
+-use crate::avm2::value::{Value, ValueKey, abc_default_value};
++use crate::avm2::value::{ReceiverKey, Value, abc_default_value};
+ use crate::avm2::verify::VerifiedMethodInfo;
+ use crate::string::AvmString;
+ use crate::tag_utils::SwfMovie;
+@@ -17,7 +17,6 @@ use gc_arena::barrier::{Write, unlock};
+ use gc_arena::lock::{OnceLock, RefLock};
+ use gc_arena::{Collect, Gc, Mutation};
+ use std::borrow::Cow;
+-use std::cell::RefMut;
+ use std::collections::HashMap;
+ use std::rc::Rc;
+ use swf::avm2::types::{
+@@ -132,8 +131,9 @@ struct MethodData<'gc> {
+ 
+     /// Bound methods associated with this `Method`.
+     ///
+-    /// TODO: This should be a weak map
+-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
++    /// Holds its entries weakly: a bound method keeps its receiver alive, so a strong map would leak
++    /// every object whose method was ever extracted (such as clips calling `addFrameScript`).
++    bound_methods: RefLock<HashMap<ReceiverKey, FunctionObjectWeak<'gc>>>,
+ 
+     /// Whether or not this method was declared as a free-standing function.
+     ///
+@@ -464,11 +464,25 @@ impl<'gc> Method<'gc> {
+         }
+     }
+ 
+-    pub fn bound_methods(
+-        &self,
++    /// Returns this method bound to `receiver`, creating it unless one is still in use.
++    pub fn bound_to(
++        self,
+         mc: &Mutation<'gc>,
+-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
+-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
++        receiver: Value<'gc>,
++        create: impl FnOnce() -> FunctionObject<'gc>,
++    ) -> FunctionObject<'gc> {
++        let mut map = unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut();
++        let key = ReceiverKey::new(receiver);
++        if let Some(existing) = map.get(&key).and_then(|weak| weak.0.upgrade(mc)) {
++            return FunctionObject(existing);
++        }
++        // Drop dead entries before growing, which keeps the cost amortized.
++        if map.len() == map.capacity() {
++            map.retain(|_, weak| weak.0.upgrade(mc).is_some());
++        }
++        let bound = create();
++        map.insert(key, FunctionObjectWeak(Gc::downgrade(bound.0)));
++        bound
+     }
+ 
+     pub fn is_function(self) -> bool {
+diff --git a/core/src/avm2/value.rs b/core/src/avm2/value.rs
+index 7c137dfd..cd7ca4b2 100644
+--- a/core/src/avm2/value.rs
++++ b/core/src/avm2/value.rs
+@@ -19,7 +19,7 @@ use gc_arena::Collect;
+ use num_bigint::BigInt;
+ use num_traits::{ToPrimitive, Zero};
+ use ruffle_macros::istr;
+-use std::hash::{Hash, Hasher};
++use std::hash::Hash;
+ use std::mem::size_of;
+ use swf::avm2::types::DefaultValue as AbcDefaultValue;
+ 
+@@ -1937,66 +1937,28 @@ impl<'gc> Value<'gc> {
+     }
+ }
+ 
+-#[derive(Clone, Collect, Copy)]
+-#[collect(no_drop)]
+-pub struct ValueKey<'gc>(pub Value<'gc>);
+-
+-impl PartialEq for ValueKey<'_> {
+-    fn eq(&self, other: &Self) -> bool {
+-        match (self.0, other.0) {
+-            (Value::Undefined, Value::Undefined) => true,
+-            (Value::Null, Value::Null) => true,
+-            (Value::Bool(a), Value::Bool(b)) => a == b,
+-            (Value::Number(a), Value::Number(b)) => {
+-                // The behavior here is very odd in FP, see the
+-                // `avm2/weird_number_bound_methods` test. This behavior is
+-                // close enough for now.
+-                a.to_bits() == b.to_bits()
+-            }
+-            (Value::Integer(a), Value::Integer(b)) => a == b,
+-            (Value::String(a), Value::String(b)) => {
+-                // This actually uses pointer equality! This means that
+-                // "a" + "bc" and "abc" are considered different strings, since
+-                // the former isn't interned.
+-                AvmString::ptr_eq(&a, &b)
+-            }
+-            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+-            _ => false,
+-        }
+-    }
+-}
+-
+-impl Eq for ValueKey<'_> {}
+-
+-impl Hash for ValueKey<'_> {
+-    fn hash<H: Hasher>(&self, state: &mut H) {
+-        match self.0 {
+-            Value::Undefined => {
+-                state.write_u8(0);
+-            }
+-            Value::Null => {
+-                state.write_u8(1);
+-            }
+-            Value::Bool(b) => {
+-                state.write_u8(2);
+-                state.write_u8(b as u8);
+-            }
+-            Value::Number(n) => {
+-                state.write_u8(3);
+-                state.write_u64(n.to_bits());
+-            }
+-            Value::Integer(i) => {
+-                state.write_u8(4);
+-                state.write_i32(i);
+-            }
+-            Value::String(s) => {
+-                state.write_u8(5);
+-                state.write_usize(s.as_ptr() as usize);
+-            }
+-            Value::Object(o) => {
+-                state.write_u8(6);
+-                state.write_usize(o.as_ptr() as usize);
+-            }
++/// Identifies the receiver of a bound method without keeping it alive.
++///
++/// Strings are compared by pointer: "a" + "bc" and "abc" are considered different receivers, since
++/// the former isn't interned. Numbers are compared by bits; the behavior in FP is very odd, see
++/// the `avm2/weird_number_bound_methods` test.
++///
++/// An address may be reused once its receiver is dead, so a key is only meaningful together with a
++/// live bound method, which holds its receiver.
++#[derive(Clone, Collect, Copy, PartialEq, Eq, Hash)]
++#[collect(require_static)]
++pub struct ReceiverKey(u8, u64);
++
++impl ReceiverKey {
++    pub fn new(receiver: Value<'_>) -> Self {
++        match receiver {
++            Value::Undefined => Self(0, 0),
++            Value::Null => Self(1, 0),
++            Value::Bool(b) => Self(2, u64::from(b)),
++            Value::Number(n) => Self(3, n.to_bits()),
++            Value::Integer(i) => Self(4, i as u64),
++            Value::String(s) => Self(5, s.as_ptr() as usize as u64),
++            Value::Object(o) => Self(6, o.as_ptr() as usize as u64),
+         }
+     }
+ }
+diff --git a/core/src/avm2/vtable.rs b/core/src/avm2/vtable.rs
+index 64e42c5d..76ff09b9 100644
+--- a/core/src/avm2/vtable.rs
++++ b/core/src/avm2/vtable.rs
+@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
+ use crate::avm2::property_map::PropertyMap;
+ use crate::avm2::scope::ScopeChain;
+ use crate::avm2::traits::{Trait, TraitKind};
+-use crate::avm2::value::{Value, ValueKey};
++use crate::avm2::value::Value;
+ use crate::avm2::{Class, Multiname, Namespace, QName};
+ use crate::context::UpdateContext;
+ use crate::string::{AvmString, StringContext};
+@@ -572,8 +572,8 @@ impl<'gc> VTable<'gc> {
+     ) -> FunctionObject<'gc> {
+         let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
+ 
+-        let mut bound_methods = full_method.method.bound_methods(context.gc());
+-        let entry = bound_methods.entry(ValueKey(receiver)).or_insert_with(|| {
++        let mc = context.gc();
++        full_method.method.bound_to(mc, receiver, || {
+             FunctionObject::from_method(
+                 context,
+                 full_method.method,
+@@ -581,9 +581,7 @@ impl<'gc> VTable<'gc> {
+                 Some(receiver),
+                 full_method.super_class_obj,
+             )
+-        });
+-
+-        *entry
++        })
+     }
+ 
+     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
 diff --git a/core/src/avm_rng.rs b/core/src/avm_rng.rs
 index cee7f19b..867dd42c 100644
 --- a/core/src/avm_rng.rs
@@ -230,18 +433,26 @@ index 61b8ae19..c8014899 100644
              (aspect_ratio * cos * prev_scale_x + sin * prev_scale_y) / (aspect_ratio * cos + sin);
          let mut new_scale_y = aspect_ratio * (sin * target_scale_x + cos * target_scale_y)
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..8ccb5309 100644
+index 2ff44500..d56cfe39 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
-@@ -394,6 +394,7 @@ pub struct Player {
+@@ -394,6 +394,15 @@ pub struct Player {
  
      /// The instant at which the SWF was launched.
      start_time: Instant,
 +    virtual_time_ms: f64,
++
++    /// When set, garbage is collected in full every this many ticks and at no other time.
++    ///
++    /// Unreachable orphan clips keep running their scripts until they are collected, so the moment
++    /// of collection is visible to the game. The default incremental collector paces itself by
++    /// allocation size, which may differ between platforms.
++    gc_interval_ticks: Option<u32>,
++    ticks_since_gc: u32,
  
      /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
      /// is raised. This defaults to 15 seconds but can be changed.
-@@ -507,32 +508,6 @@ impl Player {
+@@ -507,32 +516,6 @@ impl Player {
          });
      }
  
@@ -274,7 +485,7 @@ index 2ff44500..8ccb5309 100644
      fn add_frame_timing(&mut self, elapsed: f64) {
          self.recent_run_frame_timings.push_back(elapsed);
          if self.recent_run_frame_timings.len() >= 10 {
-@@ -560,6 +535,7 @@ impl Player {
+@@ -560,6 +543,7 @@ impl Player {
          }
  
          self.frame_accumulator += dt;
@@ -282,7 +493,7 @@ index 2ff44500..8ccb5309 100644
          let frame_duration = self.frame_duration();
  
          // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
-@@ -572,7 +548,7 @@ impl Player {
+@@ -572,7 +556,7 @@ impl Player {
              }
          };
  
@@ -291,7 +502,53 @@ index 2ff44500..8ccb5309 100644
          let mut frame = 0;
  
          while frame < max_frames_per_tick
-@@ -2265,6 +2241,46 @@ impl Player {
+@@ -633,6 +617,45 @@ impl Player {
+             StreamManager::tick(context, dt);
+         });
+         self.audio.tick();
++
++        if let Some(interval) = self.gc_interval_ticks {
++            self.ticks_since_gc += 1;
++            if self.ticks_since_gc >= interval {
++                self.ticks_since_gc = 0;
++                self.gc_arena.borrow_mut().finish_cycle();
++            }
++        }
++    }
++
++    /// Class name, SWF and count of clips that run without being on stage. DEBUG ONLY.
++    pub fn debug_orphans(&mut self) -> Vec<(String, usize)> {
++        use crate::avm2::TObject as _;
++        let mut counts = std::collections::BTreeMap::<String, usize>::new();
++        self.mutate_with_update_context(|context| {
++            OrphanManager::each_orphan_obj(context, |orphan, _| {
++                let mut nodes = 0usize;
++                let mut pending = vec![orphan];
++                while let Some(o) = pending.pop() {
++                    nodes += 1;
++                    if let Some(c) = o.as_container() { pending.extend(c.iter_render_list()); }
++                }
++                let class = orphan.object2().map(|o| format!("{:?}", o.instance_class().name())).unwrap_or_default();
++                let frames = orphan.as_movie_clip().map(|m| (m.current_frame(), m.playing()));
++                let url = orphan.movie().url().rsplit('/').next().unwrap_or("").to_string();
++                let key = format!("{class} id={} {url} playing={:?}", orphan.id(), frames.map(|f| f.1));
++                *counts.entry(key.clone()).or_default() += 1;
++                *counts.entry(format!("NODES {key}")).or_default() += nodes;
++            });
++        });
++        let mut v: Vec<_> = counts.into_iter().collect();
++        v.sort_by_key(|x| std::cmp::Reverse(x.1));
++        v
++    }
++
++    /// Collects garbage only at fixed tick numbers; see `gc_interval_ticks`.
++    pub fn set_gc_interval(&mut self, ticks: Option<u32>) {
++        self.gc_interval_ticks = ticks;
++        self.ticks_since_gc = 0;
+     }
+ 
+     pub fn time_til_next_timer(&self) -> Option<f64> {
+@@ -2265,6 +2288,46 @@ impl Player {
  
      /// Runs the closure `f` with an `UpdateContext`.
      /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
@@ -338,7 +595,7 @@ index 2ff44500..8ccb5309 100644
      pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
      where
          F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
-@@ -2336,6 +2352,7 @@ impl Player {
+@@ -2336,6 +2399,7 @@ impl Player {
                  avm2,
                  external_interface,
                  start_time: this.start_time,
@@ -346,11 +603,24 @@ index 2ff44500..8ccb5309 100644
                  update_start: Instant::now(),
                  max_execution_duration: this.max_execution_duration,
                  focus_tracker: stage.focus_tracker(),
-@@ -3097,6 +3114,7 @@ impl PlayerBuilder {
+@@ -2422,7 +2486,9 @@ impl Player {
+         self.update_mouse_state(EnumSet::empty(), false, &mut false);
+ 
+         // GC
+-        self.gc_arena.borrow_mut().collect_debt();
++        if self.gc_interval_ticks.is_none() {
++            self.gc_arena.borrow_mut().collect_debt();
++        }
+ 
+         rval
+     }
+@@ -3097,6 +3163,9 @@ impl PlayerBuilder {
                  frame_accumulator: FloatDuration::ZERO,
                  recent_run_frame_timings: VecDeque::with_capacity(10),
                  start_time: Instant::now(),
 +                virtual_time_ms: 0.0,
++                gc_interval_ticks: None,
++                ticks_since_gc: 0,
                  time_offset: 0,
                  time_til_next_timer: None,
                  max_execution_duration: self.max_execution_duration,

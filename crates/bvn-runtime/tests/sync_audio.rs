@@ -1,5 +1,3 @@
-use bvn_protocol::AudioChunkPacket;
-use bvn_runtime::audio::chunk_frame_counts;
 use bvn_runtime::sync_audio::SyncAudioBackend;
 use ruffle_core::backend::audio::{AudioBackend, AudioMixer, SoundHandle, swf};
 
@@ -90,17 +88,4 @@ fn hardware_measurements_are_hidden_from_the_game() {
     let inst = audio.start_sound(sound, &info(1)).unwrap();
     assert_eq!(audio.get_sound_peak(inst), Some([0.0, 0.0]));
     assert!(audio.get_sample_history().iter().all(|s| *s == [0.0, 0.0]));
-}
-
-fn chunk(sample_rate: u32, channels: u8, bytes: usize) -> AudioChunkPacket {
-    AudioChunkPacket { seq: 0, sample_rate, channels, pcm_i16_le: vec![0; bytes] }
-}
-
-#[test]
-fn hostile_audio_chunks_are_rejected_before_resampling() {
-    assert_eq!(chunk_frame_counts(&chunk(48000, 2, 3840), 48000), Some((2, 960, 960)));
-    assert_eq!(chunk_frame_counts(&chunk(1, 2, 3840), 48000), None);
-    assert_eq!(chunk_frame_counts(&chunk(0, 2, 3840), 48000), None);
-    assert_eq!(chunk_frame_counts(&chunk(48000, 0, 3840), 48000), None);
-    assert_eq!(chunk_frame_counts(&chunk(48000, 2, 50_000_000), 48000), None);
 }

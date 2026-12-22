@@ -1,18 +1,11 @@
-pub mod transfer;
-
 use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bvn_protocol::{
-    AudioChunkPacket, ControlMessage, GuestInputDatagram, InputDatagram, VideoFramePacket,
-    WireError,
-};
+use bvn_protocol::{ControlMessage, InputDatagram, WireError};
 use iroh::Endpoint;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, FallbackMode, Resolver, TxtRecordData};
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
@@ -22,24 +15,16 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::AbortHandle;
 
-pub const BVN_ALPN: &[u8] = b"bvn-reborn/1";
+pub const BVN_ALPN: &[u8] = b"bvn-reborn/3";
 
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 const STREAM_KIND_CONTROL: u8 = 0x01;
-const STREAM_KIND_SWF: u8 = 0x02;
 const STREAM_KIND_INPUT_FALLBACK: u8 = 0x03;
-const STREAM_KIND_VIDEO: u8 = 0x04;
-const STREAM_KIND_AUDIO: u8 = 0x05;
-const STREAM_KIND_GUEST_INPUT_FALLBACK: u8 = 0x06;
-const MAX_IN_FLIGHT_VIDEO_FRAMES: usize = 2;
-const MAX_VIDEO_FRAME_BYTES: usize = 2 * 1024 * 1024;
-const VIDEO_HEADER_LEN: usize = 12;
 
 const DATAGRAM_KIND_LOCKSTEP: u8 = 0x01;
-const DATAGRAM_KIND_GUEST_INPUT: u8 = 0x02;
 
 #[derive(Debug, Error)]
 pub enum NetError {
@@ -78,7 +63,6 @@ pub struct NetworkTelemetry {
     pub loss_permille: u16,
     pub tx_kbps: u32,
     pub rx_kbps: u32,
-    pub video_dropped_backpressure: u64,
 }
 
 /// Computes packet loss in permille (`0..=1000`, where `50` = `5.0%`) for one sample window.
@@ -98,27 +82,10 @@ pub fn update_jitter_ewma(prev_jitter: f32, prev_rtt_ms: Option<u32>, curr_rtt_m
     }
 }
 
-struct InFlightGuard(Arc<AtomicUsize>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum NetCommand {
     SendControl(ControlMessage),
     SendInput(InputDatagram),
-    SendGuestInput(GuestInputDatagram),
-    SendVideoFrame(VideoFramePacket),
-    SendAudioChunk(AudioChunkPacket),
-    SendSwfFile(PathBuf),
-    AcceptSwfTransfer {
-        dest_path: PathBuf,
-        expected_size: u64,
-        expected_blake3: [u8; 32],
-    },
     Shutdown,
 }
 
@@ -129,24 +96,8 @@ pub enum NetEvent {
     },
     Control(ControlMessage),
     Input(InputDatagram),
-    GuestInput(GuestInputDatagram),
-    SwfProgress {
-        received_bytes: u64,
-        total_bytes: u64,
-    },
-    SwfReady {
-        path: PathBuf,
-        blake3: [u8; 32],
-    },
-    SwfTransferFailed(String),
     Telemetry(NetworkTelemetry),
     Disconnected(String),
-}
-
-struct SwfReceivePlan {
-    dest_path: PathBuf,
-    expected_size: u64,
-    expected_blake3: [u8; 32],
 }
 
 /// Non-blocking handle used by the 60 FPS game loop to communicate with the
@@ -156,8 +107,6 @@ pub struct PeerSession {
     cmd_tx: mpsc::Sender<NetCommand>,
     reliable_event_rx: mpsc::UnboundedReceiver<NetEvent>,
     unreliable_event_rx: mpsc::Receiver<NetEvent>,
-    video_rx: mpsc::Receiver<VideoFramePacket>,
-    audio_rx: mpsc::Receiver<AudioChunkPacket>,
     rt_handle: tokio::runtime::Handle,
     endpoint: Arc<Endpoint>,
     tasks: Vec<AbortHandle>,
@@ -177,14 +126,6 @@ impl PeerSession {
             return Some(ev);
         }
         self.unreliable_event_rx.try_recv().ok()
-    }
-
-    pub fn try_recv_video(&mut self) -> Option<VideoFramePacket> {
-        self.video_rx.try_recv().ok()
-    }
-
-    pub fn try_recv_audio(&mut self) -> Option<AudioChunkPacket> {
-        self.audio_rx.try_recv().ok()
     }
 
     pub fn ticket(&self) -> &str {
@@ -567,25 +508,17 @@ fn spawn_session(
     let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(512);
     let (reliable_tx, reliable_event_rx) = mpsc::unbounded_channel::<NetEvent>();
     let (unreliable_tx, unreliable_event_rx) = mpsc::channel::<NetEvent>(256);
-    let (video_tx, video_rx) = mpsc::channel::<VideoFramePacket>(8);
-    let (audio_tx, audio_rx) = mpsc::channel::<AudioChunkPacket>(32);
 
     let peer_ticket =
         EndpointTicket::new(iroh::EndpointAddr::new(conn.remote_id())).encode_string();
     let _ = reliable_tx.send(NetEvent::Connected { peer_ticket });
 
-    let (swf_plan_tx, swf_plan_rx) = mpsc::channel::<SwfReceivePlan>(4);
-    let swf_plan_rx = Arc::new(tokio::sync::Mutex::new(swf_plan_rx));
-    let video_in_flight = Arc::new(AtomicUsize::new(0));
-    let video_dropped_backpressure = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::with_capacity(5);
 
     // Outbound command pump.
     let conn_out = conn.clone();
     let rel_tx_out = reliable_tx.clone();
     let endpoint_out = Arc::clone(&endpoint);
-    let in_flight_out = Arc::clone(&video_in_flight);
-    let dropped_bp_out = Arc::clone(&video_dropped_backpressure);
     tasks.push(
         rt_handle
             .spawn(async move {
@@ -606,80 +539,6 @@ fn spawn_session(
                                 send_datagram_or_uni(&conn_out, payload, STREAM_KIND_INPUT_FALLBACK);
                             }
                         }
-                        NetCommand::SendGuestInput(datagram) => {
-                            if let Ok(encoded) = datagram.encode() {
-                                let mut payload = Vec::with_capacity(1 + encoded.len());
-                                payload.push(DATAGRAM_KIND_GUEST_INPUT);
-                                payload.extend_from_slice(&encoded);
-                                send_datagram_or_uni(
-                                    &conn_out,
-                                    payload,
-                                    STREAM_KIND_GUEST_INPUT_FALLBACK,
-                                );
-                            }
-                        }
-                        NetCommand::SendVideoFrame(pkt) => {
-                            if in_flight_out.load(Ordering::Relaxed) >= MAX_IN_FLIGHT_VIDEO_FRAMES {
-                                dropped_bp_out.fetch_add(1, Ordering::Relaxed);
-                                continue;
-                            }
-                            in_flight_out.fetch_add(1, Ordering::AcqRel);
-                            let guard = InFlightGuard(Arc::clone(&in_flight_out));
-                            let conn_vid = conn_out.clone();
-                            tokio::spawn(async move {
-                                let _guard = guard;
-                                let _ = write_video_frame_uni(&conn_vid, &pkt).await;
-                            });
-                        }
-                        NetCommand::SendAudioChunk(pkt) => {
-                            if let Ok(encoded) = pkt.encode() {
-                                let conn_aud = conn_out.clone();
-                                tokio::spawn(async move {
-                                    let _ = send_tagged_uni(&conn_aud, STREAM_KIND_AUDIO, &encoded)
-                                        .await;
-                                });
-                            }
-                        }
-                        NetCommand::SendSwfFile(path) => {
-                            let conn_swf = conn_out.clone();
-                            let ev_tx = rel_tx_out.clone();
-                            tokio::spawn(async move {
-                                match conn_swf.open_uni().await {
-                                    Ok(mut send) => {
-                                        if let Err(err) = send.write_all(&[STREAM_KIND_SWF]).await {
-                                            let _ = ev_tx.send(NetEvent::SwfTransferFailed(
-                                                err.to_string(),
-                                            ));
-                                            return;
-                                        }
-                                        if let Err(err) =
-                                            transfer::send_swf_stream(&mut send, &path).await
-                                        {
-                                            let _ = ev_tx.send(NetEvent::SwfTransferFailed(
-                                                err.to_string(),
-                                            ));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        let _ = ev_tx
-                                            .send(NetEvent::SwfTransferFailed(err.to_string()));
-                                    }
-                                }
-                            });
-                        }
-                        NetCommand::AcceptSwfTransfer {
-                            dest_path,
-                            expected_size,
-                            expected_blake3,
-                        } => {
-                            let _ = swf_plan_tx
-                                .send(SwfReceivePlan {
-                                    dest_path,
-                                    expected_size,
-                                    expected_blake3,
-                                })
-                                .await;
-                        }
                         NetCommand::Shutdown => {
                             let _ = ctrl_send.finish();
                             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -695,7 +554,7 @@ fn spawn_session(
     );
 
     // Inbound control stream reader.
-    let rel_tx_ctrl = reliable_tx.clone();
+    let rel_tx_ctrl = reliable_tx;
     tasks.push(
         rt_handle
             .spawn(async move {
@@ -736,11 +595,6 @@ fn spawn_session(
                                 let _ = unrel_tx_dgram.try_send(NetEvent::Input(pkt));
                             }
                         }
-                        DATAGRAM_KIND_GUEST_INPUT => {
-                            if let Ok(pkt) = GuestInputDatagram::decode(rest) {
-                                let _ = unrel_tx_dgram.try_send(NetEvent::GuestInput(pkt));
-                            }
-                        }
                         _ => {}
                     }
                 }
@@ -750,91 +604,20 @@ fn spawn_session(
 
     // Inbound unidirectional stream reader.
     let conn_uni = conn.clone();
-    let rel_tx_uni = reliable_tx;
     let unrel_tx_uni = unreliable_tx.clone();
     tasks.push(
         rt_handle
             .spawn(async move {
                 while let Ok(mut recv) = conn_uni.accept_uni().await {
-                    let plan_rx = Arc::clone(&swf_plan_rx);
-                    let rel_tx = rel_tx_uni.clone();
                     let unrel_tx = unrel_tx_uni.clone();
-                    let vid_tx = video_tx.clone();
-                    let aud_tx = audio_tx.clone();
                     tokio::spawn(async move {
                         let mut kind = [0u8; 1];
-                        if recv.read_exact(&mut kind).await.is_err() {
-                            return;
-                        }
-                        match kind[0] {
-                            STREAM_KIND_SWF => {
-                                let plan = {
-                                    let mut guard = plan_rx.lock().await;
-                                    tokio::time::timeout(Duration::from_secs(30), guard.recv())
-                                        .await
-                                        .ok()
-                                        .flatten()
-                                };
-                                let Some(plan) = plan else {
-                                    let _ = rel_tx.send(NetEvent::SwfTransferFailed(
-                                        "received unsolicited SWF stream without active transfer plan"
-                                            .into(),
-                                    ));
-                                    return;
-                                };
-                                let res = transfer::receive_swf_stream(
-                                    &mut recv,
-                                    &plan.dest_path,
-                                    plan.expected_size,
-                                    plan.expected_blake3,
-                                    |received_bytes, total_bytes| {
-                                        let _ = unrel_tx.try_send(NetEvent::SwfProgress {
-                                            received_bytes,
-                                            total_bytes,
-                                        });
-                                    },
-                                )
-                                .await;
-                                match res {
-                                    Ok(blake3) => {
-                                        let _ = rel_tx.send(NetEvent::SwfReady {
-                                            path: plan.dest_path,
-                                            blake3,
-                                        });
-                                    }
-                                    Err(err) => {
-                                        let _ = rel_tx
-                                            .send(NetEvent::SwfTransferFailed(err.to_string()));
-                                    }
-                                }
-                            }
-                            STREAM_KIND_INPUT_FALLBACK => {
-                                if let Ok(buf) = recv.read_to_end(1024).await
-                                    && let Ok(pkt) = InputDatagram::decode(&buf)
-                                {
-                                    let _ = unrel_tx.try_send(NetEvent::Input(pkt));
-                                }
-                            }
-                            STREAM_KIND_GUEST_INPUT_FALLBACK => {
-                                if let Ok(buf) = recv.read_to_end(1024).await
-                                    && let Ok(pkt) = GuestInputDatagram::decode(&buf)
-                                {
-                                    let _ = unrel_tx.try_send(NetEvent::GuestInput(pkt));
-                                }
-                            }
-                            STREAM_KIND_VIDEO => {
-                                if let Ok(pkt) = read_video_frame_uni(&mut recv).await {
-                                    let _ = vid_tx.try_send(pkt);
-                                }
-                            }
-                            STREAM_KIND_AUDIO => {
-                                if let Ok(buf) = recv.read_to_end(256 * 1024).await
-                                    && let Ok(pkt) = AudioChunkPacket::decode(&buf)
-                                {
-                                    let _ = aud_tx.try_send(pkt);
-                                }
-                            }
-                            _ => {}
+                        if recv.read_exact(&mut kind).await.is_ok()
+                            && kind[0] == STREAM_KIND_INPUT_FALLBACK
+                            && let Ok(buf) = recv.read_to_end(1024).await
+                            && let Ok(pkt) = InputDatagram::decode(&buf)
+                        {
+                            let _ = unrel_tx.try_send(NetEvent::Input(pkt));
                         }
                     });
                 }
@@ -844,7 +627,6 @@ fn spawn_session(
 
     // Periodic telemetry task (every 500ms).
     let conn_tel = conn;
-    let dropped_bp_tel = video_dropped_backpressure;
     tasks.push(
         rt_handle
             .spawn(async move {
@@ -866,7 +648,6 @@ fn spawn_session(
                     let dt_ms = now.saturating_duration_since(prev_tick).as_millis().max(1) as u64;
                     prev_tick = now;
 
-                    let bp_drops = dropped_bp_tel.load(Ordering::Relaxed);
                     let paths = conn_tel.paths();
                     let telemetry = if let Some(selected) = paths.iter().find(|p| p.is_selected())
                     {
@@ -913,13 +694,9 @@ fn spawn_session(
                             loss_permille: compute_loss_permille(delta_lost, delta_sent),
                             tx_kbps: ((delta_tx.saturating_mul(8)) / dt_ms) as u32,
                             rx_kbps: ((delta_rx.saturating_mul(8)) / dt_ms) as u32,
-                            video_dropped_backpressure: bp_drops,
                         }
                     } else {
-                        NetworkTelemetry {
-                            video_dropped_backpressure: bp_drops,
-                            ..Default::default()
-                        }
+                        NetworkTelemetry::default()
                     };
                     let _ = unreliable_tx.try_send(NetEvent::Telemetry(telemetry));
                 }
@@ -932,8 +709,6 @@ fn spawn_session(
         cmd_tx,
         reliable_event_rx,
         unreliable_event_rx,
-        video_rx,
-        audio_rx,
         rt_handle,
         endpoint,
         tasks,
@@ -967,63 +742,6 @@ async fn send_tagged_uni(conn: &Connection, kind: u8, payload: &[u8]) -> Result<
         .map_err(std::io::Error::other)?;
     send.finish().map_err(std::io::Error::other)?;
     Ok(())
-}
-
-/// Sends a video frame over a uni-stream using a compact fixed 12-byte header
-/// followed directly by the JPEG slice (avoids copying the full frame buffer).
-async fn write_video_frame_uni(conn: &Connection, pkt: &VideoFramePacket) -> Result<(), NetError> {
-    if pkt.jpeg.len() > MAX_VIDEO_FRAME_BYTES {
-        return Err(NetError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "video frame exceeds 2 MiB limit",
-        )));
-    }
-    let mut header = [0u8; 1 + VIDEO_HEADER_LEN];
-    header[0] = STREAM_KIND_VIDEO;
-    header[1..5].copy_from_slice(&pkt.seq.to_le_bytes());
-    header[5..7].copy_from_slice(&pkt.width.to_le_bytes());
-    header[7..9].copy_from_slice(&pkt.height.to_le_bytes());
-    header[9..13].copy_from_slice(&(pkt.jpeg.len() as u32).to_le_bytes());
-
-    let mut send = conn
-        .open_uni()
-        .await
-        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
-    send.write_all(&header)
-        .await
-        .map_err(std::io::Error::other)?;
-    send.write_all(&pkt.jpeg)
-        .await
-        .map_err(std::io::Error::other)?;
-    send.finish().map_err(std::io::Error::other)?;
-    Ok(())
-}
-
-async fn read_video_frame_uni(recv: &mut RecvStream) -> Result<VideoFramePacket, NetError> {
-    let mut header = [0u8; VIDEO_HEADER_LEN];
-    recv.read_exact(&mut header)
-        .await
-        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
-    let seq = u32::from_le_bytes(header[0..4].try_into().expect("4 bytes"));
-    let width = u16::from_le_bytes(header[4..6].try_into().expect("2 bytes"));
-    let height = u16::from_le_bytes(header[6..8].try_into().expect("2 bytes"));
-    let len = u32::from_le_bytes(header[8..12].try_into().expect("4 bytes")) as usize;
-    if len > MAX_VIDEO_FRAME_BYTES {
-        return Err(NetError::Io(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "video frame exceeds 2 MiB limit",
-        )));
-    }
-    let mut jpeg = vec![0u8; len];
-    recv.read_exact(&mut jpeg)
-        .await
-        .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
-    Ok(VideoFramePacket {
-        seq,
-        width,
-        height,
-        jpeg,
-    })
 }
 
 async fn write_control_frame(send: &mut SendStream, msg: &ControlMessage) -> Result<(), NetError> {
