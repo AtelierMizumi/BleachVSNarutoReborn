@@ -651,7 +651,7 @@ index 8b02cb56..92cdf9c1 100644
      /// The instant at which the current update started.
      pub update_start: Instant,
 diff --git a/core/src/display_object.rs b/core/src/display_object.rs
-index 61b8ae19..c8014899 100644
+index 61b8ae19..4f3815c0 100644
 --- a/core/src/display_object.rs
 +++ b/core/src/display_object.rs
 @@ -504,8 +504,8 @@ impl<'gc> DisplayObjectBase<'gc> {
@@ -724,8 +724,43 @@ index 61b8ae19..c8014899 100644
          let mut new_scale_x =
              (aspect_ratio * cos * prev_scale_x + sin * prev_scale_y) / (aspect_ratio * cos + sin);
          let mut new_scale_y = aspect_ratio * (sin * target_scale_x + cos * target_scale_y)
+@@ -2504,8 +2504,18 @@ pub trait TDisplayObject<'gc>:
+     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
+         let this = self.base();
+         this.clear_invalidate_flag();
++        self.settle_before_render();
++    }
++
++    /// The part of `pre_render` that scripts can observe.
++    #[no_dynamic]
++    fn settle_before_render(self) {
++        let this = self.base();
+         this.scroll_rect
+             .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
++        if let Some(text) = self.as_edit_text() {
++            text.apply_autosize_bounds();
++        }
+     }
+ 
+     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
+diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
+index 02f3cce0..d7dbf463 100644
+--- a/core/src/display_object/avm2_button.rs
++++ b/core/src/display_object/avm2_button.rs
+@@ -319,6 +319,11 @@ impl<'gc> Avm2Button<'gc> {
+         children.into_iter().filter_map(Lock::get)
+     }
+ 
++    /// The child shown for the current state; it is drawn but is not on a render list.
++    pub fn current_state_child(self) -> Option<DisplayObject<'gc>> {
++        self.get_state_child(self.0.state.get().into())
++    }
++
+     /// Get the display object that represents a particular button state.
+     pub fn get_state_child(self, state: swf::ButtonState) -> Option<DisplayObject<'gc>> {
+         match state {
 diff --git a/core/src/player.rs b/core/src/player.rs
-index 2ff44500..f35c3dce 100644
+index 2ff44500..a0597581 100644
 --- a/core/src/player.rs
 +++ b/core/src/player.rs
 @@ -394,6 +394,15 @@ pub struct Player {
@@ -840,7 +875,38 @@ index 2ff44500..f35c3dce 100644
      }
  
      pub fn time_til_next_timer(&self) -> Option<f64> {
-@@ -2265,6 +2288,72 @@ impl Player {
+@@ -2048,6 +2071,30 @@ impl Player {
+         self.render_impl::<true>();
+     }
+ 
++    /// Applies the state changes that normally happen while drawing a frame: `Event.RENDER`, pending
++    /// `scrollRect`s and pending text field auto-sizing. Scripts can observe all of them, so a peer
++    /// that skips drawing a frame must still apply them or its game drifts from the other one.
++    pub fn settle_before_render(&mut self) {
++        if self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated()) {
++            self.update(|context| {
++                let stage = context.stage;
++                stage.broadcast_render(context);
++            });
++        }
++        self.mutate_with_update_context(|context| {
++            let mut pending: Vec<DisplayObject<'_>> = vec![context.stage.into()];
++            while let Some(object) = pending.pop() {
++                object.settle_before_render();
++                if let Some(container) = object.as_container() {
++                    pending.extend(container.iter_render_list());
++                }
++                if let Some(button) = object.as_avm2_button() {
++                    pending.extend(button.current_state_child());
++                }
++            }
++        });
++    }
++
+     /// Does everything `render` does, except drawing the frame itself.
+     ///
+     /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+@@ -2265,6 +2312,72 @@ impl Player {
  
      /// Runs the closure `f` with an `UpdateContext`.
      /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
@@ -913,7 +979,7 @@ index 2ff44500..f35c3dce 100644
      pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
      where
          F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
-@@ -2336,6 +2425,7 @@ impl Player {
+@@ -2336,6 +2449,7 @@ impl Player {
                  avm2,
                  external_interface,
                  start_time: this.start_time,
@@ -921,7 +987,7 @@ index 2ff44500..f35c3dce 100644
                  update_start: Instant::now(),
                  max_execution_duration: this.max_execution_duration,
                  focus_tracker: stage.focus_tracker(),
-@@ -2422,7 +2512,9 @@ impl Player {
+@@ -2422,7 +2536,9 @@ impl Player {
          self.update_mouse_state(EnumSet::empty(), false, &mut false);
  
          // GC
@@ -932,7 +998,7 @@ index 2ff44500..f35c3dce 100644
  
          rval
      }
-@@ -3097,6 +3189,9 @@ impl PlayerBuilder {
+@@ -3097,6 +3213,9 @@ impl PlayerBuilder {
                  frame_accumulator: FloatDuration::ZERO,
                  recent_run_frame_timings: VecDeque::with_capacity(10),
                  start_time: Instant::now(),

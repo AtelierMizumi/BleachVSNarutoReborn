@@ -943,6 +943,8 @@ impl GameRuntime for RuffleRuntime {
         };
         if let Ok(mut guard) = player.lock() {
             guard.tick(FloatDuration::from_millis(FIXED_FRAME_MS));
+            // Whether this frame gets drawn is up to the display and must not affect the game.
+            guard.settle_before_render();
             if matches!(self.backend_kind, BackendKind::Headless) {
                 guard.render();
                 self.digest_tick

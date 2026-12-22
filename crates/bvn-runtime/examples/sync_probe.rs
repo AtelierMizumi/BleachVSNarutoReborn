@@ -132,6 +132,11 @@ fn main() {
     let option = |name: &str| {
         args.iter().position(|a| a == name).map(|i| args.get(i + 1).cloned().unwrap_or_default())
     };
+    // Script errors inside the game are logged as errors by Ruffle.
+    tracing_subscriber::fmt()
+        .with_env_filter("error,symphonia=off,symphonia_bundle_mp3=off,symphonia_core=off")
+        .with_writer(std::io::stderr)
+        .init();
     bvn_runtime::sync_audio::set_muted(option("--sound").is_none());
     let swf = std::fs::read(&args[1]).expect("read game.swf");
     let script = Script::parse(Path::new(&args[2]));
