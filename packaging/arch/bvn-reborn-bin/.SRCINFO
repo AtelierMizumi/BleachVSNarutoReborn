@@ -26,6 +26,6 @@ pkgbase = bvn-reborn-bin
 	options = !strip
 	options = !debug
 	source = bvn-reborn-v0.2.0-linux-x86_64.tar.gz::https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/download/v0.2.0/bvn-reborn-v0.2.0-linux-x86_64.tar.gz
-	sha256sums = SKIP
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = bvn-reborn-bin

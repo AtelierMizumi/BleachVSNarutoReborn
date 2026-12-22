@@ -33,6 +33,6 @@ pkgbase = bvn-reborn
 	conflicts = bvn-reborn-bin
 	options = !lto
 	source = bvn-reborn-0.2.0.tar.gz::https://github.com/AtelierMizumi/BleachVSNarutoReborn/archive/refs/tags/v0.2.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 0000000000000000000000000000000000000000000000000000000000000000
 
 pkgname = bvn-reborn

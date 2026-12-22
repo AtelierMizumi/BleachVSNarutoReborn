@@ -32,8 +32,8 @@ conflicts=('bvn-reborn')
 options=('!strip' '!debug')
 install=bvn-reborn-bin.install
 source=("bvn-reborn-v${pkgver}-linux-x86_64.tar.gz::${url}/releases/download/v${pkgver}/bvn-reborn-v${pkgver}-linux-x86_64.tar.gz")
-# Run `updpkgsums` once the v0.2.0 release exists.
-sha256sums=('SKIP')
+# Placeholder that never matches: run `updpkgsums` once the v0.2.0 release exists.
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
 
 package() {
   cd "bvn-reborn-v${pkgver}-linux-x86_64"
