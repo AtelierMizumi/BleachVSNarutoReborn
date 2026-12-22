@@ -101,6 +101,8 @@ impl Notice {
 pub enum OverlayAction {
     HostRoom,
     JoinRoom(String),
+    /// Join with the room code on the clipboard, which only the window can read.
+    PasteAndJoin,
     Rematch,
     LeaveRoom,
     PickSwf,
@@ -250,8 +252,10 @@ pub fn draw_overlay(
         .fixed_size(PANEL_SIZE)
         .show(ctx, |ui| {
             ui.set_min_size(PANEL_SIZE);
+            let mut selected_tab = None;
             ui.horizontal(|ui| {
                 ui.set_min_height(34.0);
+                ui.spacing_mut().item_spacing.x = 18.0;
                 for (tab, vi, en) in [
                     (OverlayTab::Play, "Chơi mạng", "Online"),
                     (OverlayTab::Controls, "Phím bấm", "Controls"),
@@ -259,9 +263,13 @@ pub fn draw_overlay(
                 ] {
                     let selected = state.tab == tab;
                     let label = RichText::new(tr(lang, vi, en)).color(if selected { ACCENT } else { MUTED });
-                    if ui.add(egui::Button::new(label.strong()).frame(false)).clicked() {
+                    let button = ui.add(egui::Button::new(label.strong()).frame(false));
+                    if button.clicked() {
                         state.tab = tab;
                         state.rebinding = None;
+                    }
+                    if selected {
+                        selected_tab = Some(button);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -281,16 +289,44 @@ pub fn draw_overlay(
                 OverlayTab::Controls => draw_controls(state, config, ui, &mut actions),
                 OverlayTab::Settings => draw_settings(config, ui, &mut actions),
             }
+            // Arrow keys and gamepads move from the focused item, so there must always be one.
+            if let Some(tab) = selected_tab {
+                focus_if_none(&tab);
+            }
         });
+    draw_focus_ring(ctx);
     actions
 }
 
+fn focus_if_none(response: &egui::Response) {
+    if response.ctx.memory(|memory| memory.focused().is_none()) {
+        response.request_focus();
+    }
+}
+
+fn draw_focus_ring(ctx: &egui::Context) {
+    if let Some(id) = ctx.memory(|memory| memory.focused())
+        && let Some(focused) = ctx.read_response(id)
+    {
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("bvn-focus"));
+        ctx.layer_painter(layer).rect_stroke(
+            focused.rect.expand(2.0),
+            CornerRadius::same(6),
+            Stroke::new(2.0, TEXT),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// The main thing to do on a screen; confirming without moving first triggers it.
 fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    ui.add(
+    let response = ui.add(
         egui::Button::new(RichText::new(label).color(ON_ACCENT).strong())
             .fill(ACCENT)
             .stroke(Stroke::NONE),
-    )
+    );
+    focus_if_none(&response);
+    response
 }
 
 fn choice(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
@@ -343,9 +379,12 @@ fn draw_play(
             }
             ui.add_space(16.0);
             ui.heading(tr(lang, "Vào phòng của bạn bè", "Join a friend"));
+            if ui.button(tr(lang, "Dán mã và vào phòng", "Paste code and join")).clicked() {
+                actions.push(OverlayAction::PasteAndJoin);
+            }
             ui.horizontal(|ui| {
                 let field = egui::TextEdit::singleline(&mut state.room_code_input)
-                    .hint_text(tr(lang, "Dán mã phòng vào đây", "Paste the room code here"))
+                    .hint_text(tr(lang, "Hoặc gõ mã phòng vào đây", "Or type the room code here"))
                     .desired_width(360.0)
                     .margin(Margin::symmetric(10, 8));
                 let response = ui.add(field);

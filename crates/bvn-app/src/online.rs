@@ -226,6 +226,8 @@ impl<R: GameRuntime> OnlineController<R> {
                     abort: task.abort_handle(),
                 });
             }
+            // The window reads the clipboard and sends `JoinRoom`.
+            OverlayAction::PasteAndJoin => {}
             OverlayAction::Rematch => self.request_rematch(),
             OverlayAction::LeaveRoom => self.end_online(None),
             OverlayAction::PickSwf => {

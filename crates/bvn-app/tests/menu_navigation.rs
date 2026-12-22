@@ -1,0 +1,116 @@
+//! The room menu must be fully usable with only a keyboard or only a gamepad.
+
+use bvn_app::config::AppConfig;
+use bvn_app::input::{MenuEvent, MenuNavigator};
+use bvn_app::overlay::{OverlayAction, OverlayPhase, OverlayState, OverlayTab, draw_overlay, install_style};
+use bvn_protocol::BvnInputMask;
+use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
+
+struct Menu {
+    ctx: egui::Context,
+    state: OverlayState,
+    time: f64,
+}
+
+impl Menu {
+    fn open(phase: OverlayPhase) -> Self {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let state = OverlayState { menu_open: true, phase, ..Default::default() };
+        let mut menu = Self { ctx, state, time: 0.0 };
+        for _ in 0..3 {
+            menu.frame(vec![]);
+        }
+        menu
+    }
+
+    fn frame(&mut self, events: Vec<Event>) -> Vec<OverlayAction> {
+        self.time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1024.0, 768.0))),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        let mut actions = Vec::new();
+        let config = AppConfig::default();
+        let _ = self.ctx.run_ui(input, |ui| {
+            actions.extend(draw_overlay(&mut self.state, &config, true, ui.ctx()));
+        });
+        actions
+    }
+
+    fn press(&mut self, key: Key) -> Vec<OverlayAction> {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut actions = self.frame(vec![event(true)]);
+        actions.extend(self.frame(vec![event(false)]));
+        actions.extend(self.frame(vec![]));
+        actions
+    }
+
+    /// Every action reachable by confirming after up to `depth` arrow presses.
+    fn reachable(phase: &OverlayPhase, path: &[Key]) -> Vec<OverlayAction> {
+        let mut menu = Self::open(phase.clone());
+        for key in path {
+            menu.press(*key);
+        }
+        menu.press(Key::Enter)
+    }
+}
+
+fn can_reach(phase: OverlayPhase, wanted: &OverlayAction) -> bool {
+    let arrows = [Key::ArrowDown, Key::ArrowUp, Key::ArrowLeft, Key::ArrowRight];
+    let mut paths = vec![vec![]];
+    for a in arrows {
+        paths.push(vec![a]);
+        for b in arrows {
+            paths.push(vec![a, b]);
+            paths.extend(arrows.map(|c| vec![a, b, c]));
+        }
+    }
+    paths.iter().any(|path| Menu::reachable(&phase, path).contains(wanted))
+}
+
+#[test]
+fn confirm_alone_does_the_main_thing_on_each_screen() {
+    assert_eq!(Menu::reachable(&OverlayPhase::Offline, &[]), [OverlayAction::HostRoom]);
+    assert_eq!(Menu::reachable(&OverlayPhase::Playing, &[]), [OverlayAction::Rematch]);
+}
+
+#[test]
+fn joining_leaving_and_cancelling_need_no_mouse() {
+    assert!(can_reach(OverlayPhase::Offline, &OverlayAction::PasteAndJoin));
+    assert!(can_reach(OverlayPhase::Playing, &OverlayAction::LeaveRoom));
+    assert!(can_reach(OverlayPhase::Joining, &OverlayAction::LeaveRoom));
+    let waiting = OverlayPhase::WaitingForGuest { ticket: "endpointabc".into() };
+    assert!(can_reach(waiting, &OverlayAction::LeaveRoom));
+}
+
+#[test]
+fn tabs_are_reachable_with_arrows() {
+    let mut menu = Menu::open(OverlayPhase::Joining);
+    for _ in 0..3 {
+        menu.press(Key::ArrowUp);
+    }
+    menu.press(Key::ArrowRight);
+    menu.press(Key::Enter);
+    assert_ne!(menu.state.tab, OverlayTab::Play);
+}
+
+#[test]
+fn gamepad_buttons_become_menu_events_once_per_press() {
+    let mut navigator = MenuNavigator::default();
+    let down = BvnInputMask::DOWN;
+    assert_eq!(navigator.update(down), [MenuEvent::Key(Key::ArrowDown)]);
+    assert_eq!(navigator.update(down), []);
+    assert_eq!(navigator.update(BvnInputMask::empty()), []);
+    assert_eq!(navigator.update(BvnInputMask::JUMP), [MenuEvent::Key(Key::Enter)]);
+    assert_eq!(navigator.update(BvnInputMask::DASH), [MenuEvent::Close]);
+}

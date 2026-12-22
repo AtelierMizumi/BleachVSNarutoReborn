@@ -6,7 +6,7 @@ use anyhow::Result;
 use bvn_app::assets::{discover_swf, offline_storage_dir};
 use bvn_app::config::AppConfig;
 use bvn_app::gamepad::Gamepads;
-use bvn_app::input::InputState;
+use bvn_app::input::{InputState, MenuEvent, MenuNavigator};
 use bvn_app::online::OnlineController;
 use bvn_app::overlay::{OverlayAction, draw_overlay, install_style};
 use bvn_protocol::BvnInputMask;
@@ -28,7 +28,7 @@ const STAGE_W: u32 = 800;
 const STAGE_H: u32 = 600;
 
 #[derive(Debug, Parser)]
-#[command(name = "bvn-reborn", about = "Bleach vs Naruto 3.3 Native Rust + P2P")]
+#[command(name = "bvn-reborn", about = "Bleach vs Naruto 3.3 with online play")]
 struct CliArgs {
     /// Path to Bleach vs Naruto 3.3 game.swf
     #[arg(long)]
@@ -64,6 +64,9 @@ struct AppRunner {
     config: AppConfig,
     input: InputState,
     gamepads: Gamepads,
+    menu_navigator: MenuNavigator,
+    /// Gamepad presses waiting to reach the room menu as key presses.
+    menu_keys: Vec<egui::Event>,
     gpu: Option<GpuState>,
     controller: Option<OnlineController<RuffleRuntime>>,
     pending_mouse_pos: Option<(f64, f64)>,
@@ -99,6 +102,8 @@ impl AppRunner {
             config,
             input,
             gamepads: Gamepads::new(),
+            menu_navigator: MenuNavigator::default(),
+            menu_keys: Vec::new(),
             gpu: None,
             controller: None,
             pending_mouse_pos: None,
@@ -249,6 +254,10 @@ impl AppRunner {
         Ok(())
     }
 
+    fn next_tick(&self) -> Instant {
+        self.last_tick + FIXED_DT.saturating_sub(self.accumulator)
+    }
+
     fn flush_pending_mouse_move(&mut self) {
         let Some((sx, sy)) = self.pending_mouse_pos.take() else {
             return;
@@ -277,8 +286,29 @@ impl AppRunner {
             let Some(ctrl) = &mut self.controller else {
                 continue;
             };
-            let menu_open = ctrl.state().menu_open;
             let [pad1, pad2] = self.gamepads.poll();
+            if self.gamepads.take_menu_press() {
+                ctrl.state_mut().toggle_menu();
+            }
+            // Fed even while the menu is closed, so a held button is not a new press when it opens.
+            for event in self.menu_navigator.update(merge(pad1, pad2)) {
+                if !ctrl.state().menu_open {
+                    continue;
+                }
+                match event {
+                    MenuEvent::Close => ctrl.state_mut().toggle_menu(),
+                    MenuEvent::Key(key) => {
+                        self.menu_keys.extend([true, false].map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }));
+                    }
+                }
+            }
+            let menu_open = ctrl.state().menu_open;
             let p1 = merge(self.input.p1_mask(), pad1);
             // An online match cannot pause, so an open menu only stops our own fighter.
             ctrl.step(if menu_open { BvnInputMask::empty() } else { p1 }, now_ms);
@@ -353,7 +383,8 @@ impl AppRunner {
             }
         };
 
-        let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        let mut raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        raw_input.events.append(&mut self.menu_keys);
         let mut new_stage_rect = gpu.last_stage_rect;
         let config = ctrl.config().clone();
         let mut pending_actions = Vec::new();
@@ -468,6 +499,12 @@ impl AppRunner {
         }
 
         for action in pending_actions {
+            let action = match action {
+                OverlayAction::PasteAndJoin => OverlayAction::JoinRoom(
+                    gpu.egui_winit.clipboard_text().unwrap_or_default().trim().to_owned(),
+                ),
+                other => other,
+            };
             let rebind_updated = matches!(
                 action,
                 OverlayAction::SetBinding(_, _) | OverlayAction::ResetBindings
@@ -560,8 +597,10 @@ impl ApplicationHandler for AppRunner {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
-        let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
-        if resp.repaint {
+        // The key being assigned to an action must not also move around the menu.
+        let assigning_key = matches!(event, WindowEvent::KeyboardInput { .. })
+            && self.controller.as_ref().is_some_and(|ctrl| ctrl.state().rebinding.is_some());
+        if !assigning_key && gpu.egui_winit.on_window_event(&gpu.window, &event).repaint {
             gpu.window.request_redraw();
         }
 
@@ -592,6 +631,15 @@ impl ApplicationHandler for AppRunner {
                         if let Some(ctrl) = &mut self.controller {
                             ctrl.state_mut().toggle_menu();
                         }
+                        return;
+                    }
+                    if pressed
+                        && code == KeyCode::Escape
+                        && let Some(ctrl) = &mut self.controller
+                        && ctrl.state().menu_open
+                        && ctrl.state().rebinding.is_none()
+                    {
+                        ctrl.state_mut().toggle_menu();
                         return;
                     }
                     if pressed && code == KeyCode::F2 {
@@ -660,22 +708,21 @@ impl ApplicationHandler for AppRunner {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.step_simulation();
-                self.render();
-            }
+            WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let next = self.last_tick + FIXED_DT.saturating_sub(self.accumulator);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
-        if Instant::now() >= next
-            && let Some(gpu) = &self.gpu
-        {
-            gpu.window.request_redraw();
+        // Ticks do not wait for redraws: compositors stop redrawing hidden windows, and a match must
+        // keep running for the other player when this window is covered.
+        if Instant::now() >= self.next_tick() {
+            self.step_simulation();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
         }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick()));
     }
 }
 

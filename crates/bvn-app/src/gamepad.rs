@@ -1,5 +1,5 @@
 use bvn_protocol::BvnInputMask;
-use gilrs::{Axis, Button, Gilrs};
+use gilrs::{Axis, Button, EventType, Gilrs};
 
 const STICK_THRESHOLD: f32 = 0.5;
 
@@ -19,20 +19,35 @@ const BUTTONS: [(Button, BvnInputMask); 12] = [
     (Button::Select, BvnInputMask::BACK),
 ];
 
-pub struct Gamepads(Option<Gilrs>);
+pub struct Gamepads {
+    gilrs: Option<Gilrs>,
+    menu_pressed: bool,
+}
 
 impl Gamepads {
     pub fn new() -> Self {
-        Self(Gilrs::new().inspect_err(|err| tracing::warn!("gamepads disabled: {err}")).ok())
+        let gilrs =
+            Gilrs::new().inspect_err(|err| tracing::warn!("gamepads disabled: {err}")).ok();
+        Self { gilrs, menu_pressed: false }
+    }
+
+    /// Whether the room menu button (guide, or clicking the right stick) was pressed since last asked.
+    pub fn take_menu_press(&mut self) -> bool {
+        std::mem::take(&mut self.menu_pressed)
     }
 
     /// Current input of the first and second connected pad.
     pub fn poll(&mut self) -> [BvnInputMask; 2] {
         let mut masks = [BvnInputMask::empty(); 2];
-        let Some(gilrs) = &mut self.0 else {
+        let Some(gilrs) = &mut self.gilrs else {
             return masks;
         };
-        while gilrs.next_event().is_some() {}
+        while let Some(event) = gilrs.next_event() {
+            // Neither button is used by the game, so opening the menu never leaks into a match.
+            if let EventType::ButtonPressed(Button::Mode | Button::RightThumb, _) = event.event {
+                self.menu_pressed = true;
+            }
+        }
         for (mask, (_, pad)) in masks.iter_mut().zip(gilrs.gamepads()) {
             for (button, bit) in BUTTONS {
                 if pad.is_pressed(button) {

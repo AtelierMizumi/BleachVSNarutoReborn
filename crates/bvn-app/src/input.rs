@@ -53,3 +53,31 @@ impl InputState {
         self.held.clear();
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEvent {
+    Key(egui::Key),
+    Close,
+}
+
+/// Turns gamepad buttons into key presses for the room menu, once per press.
+#[derive(Debug, Default)]
+pub struct MenuNavigator {
+    held: BvnInputMask,
+}
+
+impl MenuNavigator {
+    pub fn update(&mut self, pad: BvnInputMask) -> Vec<MenuEvent> {
+        const MAP: [(BvnInputMask, MenuEvent); 6] = [
+            (BvnInputMask::UP, MenuEvent::Key(egui::Key::ArrowUp)),
+            (BvnInputMask::DOWN, MenuEvent::Key(egui::Key::ArrowDown)),
+            (BvnInputMask::LEFT, MenuEvent::Key(egui::Key::ArrowLeft)),
+            (BvnInputMask::RIGHT, MenuEvent::Key(egui::Key::ArrowRight)),
+            (BvnInputMask::JUMP, MenuEvent::Key(egui::Key::Enter)),
+            (BvnInputMask::DASH, MenuEvent::Close),
+        ];
+        let pressed = pad.bits() & !self.held.bits();
+        self.held = pad;
+        MAP.iter().filter(|(bit, _)| pressed & bit.bits() != 0).map(|(_, event)| *event).collect()
+    }
+}
