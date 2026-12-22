@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use bvn_protocol::BvnInputMask;
 use chrono::{DateTime, FixedOffset, TimeZone};
 use ruffle_core::backend::audio::NullAudioBackend;
+use ruffle_core::backend::ui::FontDefinition;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::storage::{MemoryStorageBackend, StorageBackend};
 use ruffle_core::config::Letterbox;
@@ -15,6 +16,7 @@ use ruffle_core::events::{
 };
 use ruffle_core::swf::Color;
 use ruffle_core::tag_utils::SwfMovieData;
+use ruffle_core::font::{DefaultFont, FontFileData};
 use ruffle_core::{FloatDuration, Player, PlayerBuilder, TickMode};
 use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
 use ruffle_render::backend::null::NullRenderer;
@@ -886,6 +888,7 @@ impl RuffleRuntime {
         if let Ok(mut guard) = player.lock()
         {
             guard.set_gc_interval(Some(GC_INTERVAL_TICKS));
+            register_fonts(&mut guard);
         }
         self.player = Some(player);
         self.online = matches!(mode, RuntimeMode::Online { .. });
@@ -967,6 +970,31 @@ impl GameRuntime for RuffleRuntime {
 
     fn set_viewport_size(&mut self, width: u32, height: u32) {
         RuffleRuntime::set_viewport_size(self, width, height);
+    }
+}
+
+/// Some of the game's text is Chinese and uses device fonts. Text metrics are visible to scripts, so
+/// every peer must use this font rather than whatever its system has installed.
+fn register_fonts(player: &mut Player) {
+    const NAME: &str = "Noto Sans CJK SC";
+    player.register_device_font(FontDefinition::FontFile {
+        name: NAME.into(),
+        is_bold: false,
+        is_italic: false,
+        data: FontFileData::new(
+            include_bytes!("../assets/NotoSansSC-subset.otf").as_slice(),
+        ),
+        index: 0,
+    });
+    for font in [
+        DefaultFont::Sans,
+        DefaultFont::Serif,
+        DefaultFont::Typewriter,
+        DefaultFont::JapaneseGothic,
+        DefaultFont::JapaneseGothicMono,
+        DefaultFont::JapaneseMincho,
+    ] {
+        player.set_default_font(font, vec!["Noto Sans".into(), NAME.into()]);
     }
 }
 

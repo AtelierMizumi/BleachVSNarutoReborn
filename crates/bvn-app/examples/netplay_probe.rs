@@ -21,6 +21,8 @@ use ruffle_render_wgpu::descriptors::Descriptors;
 const TICK: Duration = Duration::from_nanos(16_666_667);
 
 fn main() {
+    // Test runs must not disturb whoever is using the computer.
+    bvn_runtime::sync_audio::set_muted(std::env::var_os("BVN_SOUND").is_none());
     tracing_subscriber::fmt().with_env_filter("bvn_app=info,bvn_net=warn").init();
     let args: Vec<String> = std::env::args().collect();
     let option = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1));

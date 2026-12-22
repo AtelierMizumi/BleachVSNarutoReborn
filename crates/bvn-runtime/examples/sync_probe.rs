@@ -1,7 +1,7 @@
 //! Replays an input script against `game.swf` and prints a state digest every 60 ticks.
 //!
 //! `sync_probe <game.swf> <script> [--ticks N] [--lag] [--flip TICK] [--shots DIR] [--every N]
-//! [--dump TICK,FILE]`
+//! [--dump TICK,FILE] [--size WxH] [--sound]`
 //!
 //! Two runs of the same script must print identical digests on any machine. `--lag` stalls and
 //! skips rendering at random to imitate a slow peer; `--flip` changes P2's input for 40 ticks and
@@ -132,6 +132,7 @@ fn main() {
     let option = |name: &str| {
         args.iter().position(|a| a == name).map(|i| args.get(i + 1).cloned().unwrap_or_default())
     };
+    bvn_runtime::sync_audio::set_muted(option("--sound").is_none());
     let swf = std::fs::read(&args[1]).expect("read game.swf");
     let script = Script::parse(Path::new(&args[2]));
     let ticks: u32 = option("--ticks").map_or(6000, |t| t.parse().unwrap());
@@ -143,6 +144,11 @@ fn main() {
         (tick.parse::<u32>().unwrap(), PathBuf::from(file))
     });
     let every: u32 = option("--every").map_or(60, |t| t.parse().unwrap());
+
+    let (width, height) = option("--size").map_or((800, 600), |t| {
+        let (w, h) = t.split_once('x').expect("--size WxH");
+        (w.parse().unwrap(), h.parse().unwrap())
+    });
 
     let instance =
         create_wgpu_instance(wgpu::Backends::all(), wgpu::BackendOptions::default(), None);
@@ -158,8 +164,7 @@ fn main() {
         .expect("no GPU adapter");
     eprintln!("gpu: {}", adapter.get_info().name);
     let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
-    let mut runtime = RuffleRuntime::new_wgpu(descriptors, 800, 600, None)
-    .unwrap();
+    let mut runtime = RuffleRuntime::new_wgpu(descriptors, width, height, None).unwrap();
     runtime.load_swf(&swf, RuntimeMode::Online { rng_seed: script.seed.unwrap_or(42) }).unwrap();
 
     let mut timings = Vec::new();

@@ -33,6 +33,9 @@ struct CliArgs {
     /// Path to Bleach vs Naruto 3.3 game.swf
     #[arg(long)]
     swf: Option<PathBuf>,
+    /// Start without sound
+    #[arg(long)]
+    mute: bool,
     /// Log FPS, tick/render ms, and RSS memory every 2 seconds
     #[arg(long)]
     perf_log: bool,
@@ -776,6 +779,7 @@ fn build_log_filter(debug: bool) -> tracing_subscriber::EnvFilter {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
+    bvn_runtime::sync_audio::set_muted(cli.mute);
     tracing_subscriber::fmt()
         .with_env_filter(build_log_filter(cli.debug))
         .init();

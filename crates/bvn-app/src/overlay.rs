@@ -17,7 +17,7 @@ const ON_ACCENT: Color32 = Color32::from_rgb(28, 16, 4);
 const GOOD: Color32 = Color32::from_rgb(122, 200, 120);
 const BAD: Color32 = Color32::from_rgb(255, 128, 110);
 
-const PANEL_SIZE: Vec2 = Vec2::new(480.0, 400.0);
+const PANEL_SIZE: Vec2 = Vec2::new(540.0, 400.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverlayTab {
@@ -251,6 +251,7 @@ pub fn draw_overlay(
         .show(ctx, |ui| {
             ui.set_min_size(PANEL_SIZE);
             ui.horizontal(|ui| {
+                ui.set_min_height(34.0);
                 for (tab, vi, en) in [
                     (OverlayTab::Play, "Chơi mạng", "Online"),
                     (OverlayTab::Controls, "Phím bấm", "Controls"),
@@ -290,6 +291,11 @@ fn primary(ui: &mut egui::Ui, label: &str) -> egui::Response {
             .fill(ACCENT)
             .stroke(Stroke::NONE),
     )
+}
+
+fn choice(ui: &mut egui::Ui, selected: bool, label: &str) -> bool {
+    let (text, fill) = if selected { (ON_ACCENT, ACCENT) } else { (TEXT, FIELD) };
+    ui.add(egui::Button::new(RichText::new(label).color(text)).fill(fill)).clicked()
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -340,7 +346,7 @@ fn draw_play(
             ui.horizontal(|ui| {
                 let field = egui::TextEdit::singleline(&mut state.room_code_input)
                     .hint_text(tr(lang, "Dán mã phòng vào đây", "Paste the room code here"))
-                    .desired_width(300.0)
+                    .desired_width(360.0)
                     .margin(Margin::symmetric(10, 8));
                 let response = ui.add(field);
                 let submitted =
@@ -463,7 +469,7 @@ fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<Overla
         ui.label(tr(lang, "Độ nét", "Sharpness"));
         ui.horizontal(|ui| {
             for resolution in StageResolution::ALL {
-                if ui.selectable_label(config.stage_resolution == resolution, resolution.label()).clicked() {
+                if choice(ui, config.stage_resolution == resolution, resolution.label()) {
                     actions.push(OverlayAction::SetStageResolution(resolution));
                 }
             }
@@ -477,7 +483,7 @@ fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<Overla
                 (RenderQuality::Medium, "Vừa", "Medium"),
                 (RenderQuality::High, "Cao", "High"),
             ] {
-                if ui.selectable_label(config.render_quality == quality, tr(lang, vi, en)).clicked() {
+                if choice(ui, config.render_quality == quality, tr(lang, vi, en)) {
                     actions.push(OverlayAction::SetRenderQuality(quality));
                 }
             }
@@ -507,7 +513,7 @@ fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<Overla
         ui.label("Ngôn ngữ / Language");
         ui.horizontal(|ui| {
             for (language, label) in [(Language::Vietnamese, "Tiếng Việt"), (Language::English, "English")] {
-                if ui.selectable_label(lang == language, label).clicked() {
+                if choice(ui, lang == language, label) {
                     actions.push(OverlayAction::SetLanguage(language));
                 }
             }

@@ -4,6 +4,8 @@
 //! card running a few milliseconds ahead would shift the shared random sequence and desync the
 //! match. Here the real mixer is output only: everything the game can read comes from the ticks.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use cpal::SampleFormat;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use ruffle_core::FloatDuration;
@@ -19,6 +21,21 @@ use crate::RuntimeError;
 const TICK_MS: f64 = 1000.0 / 60.0;
 /// `SoundInfo` in/out points are always expressed in 44.1 kHz sample frames.
 const SOUND_INFO_RATE: f64 = 44_100.0;
+
+static MUTED: AtomicBool = AtomicBool::new(false);
+
+/// Sends silence to the sound card from now on. The game still plays and mixes every sound, so
+/// tests keep exercising the audio path without making noise.
+pub fn set_muted(muted: bool) {
+    MUTED.store(muted, Ordering::Relaxed);
+}
+
+/// Replaces mixed samples with silence while muted.
+fn apply_mute<T: Default + Clone>(out: &mut [T]) {
+    if MUTED.load(Ordering::Relaxed) {
+        out.fill(T::default());
+    }
+}
 
 struct Instance {
     output: SoundInstanceHandle,
@@ -85,13 +102,19 @@ fn open_output() -> Result<SyncAudioBackend, RuntimeError> {
     let stream = match format {
         SampleFormat::F32 => device.build_output_stream(
             &config,
-            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| proxy.mix::<f32>(out),
+            move |out: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                proxy.mix::<f32>(out);
+                apply_mute(out);
+            },
             on_error,
             None,
         ),
         SampleFormat::I16 => device.build_output_stream(
             &config,
-            move |out: &mut [i16], _: &cpal::OutputCallbackInfo| proxy.mix::<i16>(out),
+            move |out: &mut [i16], _: &cpal::OutputCallbackInfo| {
+                proxy.mix::<i16>(out);
+                apply_mute(out);
+            },
             on_error,
             None,
         ),
@@ -224,5 +247,21 @@ impl AudioBackend for SyncAudioBackend {
 
     fn get_sample_history(&self) -> [[f32; 2]; 1024] {
         [[0.0; 2]; 1024]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn muting_silences_mixed_samples() {
+        let mut out = [0.5f32, -0.25];
+        apply_mute(&mut out);
+        assert_eq!(out, [0.5, -0.25]);
+        set_muted(true);
+        apply_mute(&mut out);
+        set_muted(false);
+        assert_eq!(out, [0.0, 0.0]);
     }
 }
