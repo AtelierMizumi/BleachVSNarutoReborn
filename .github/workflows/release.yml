@@ -23,7 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Oldest runner on purpose: the binary then needs only glibc 2.35.
+          - os: ubuntu-22.04
             target: linux-x86_64
           - os: windows-latest
             target: windows-x86_64
@@ -127,7 +128,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
+          # A tag with a suffix (v0.2.0-beta.1) is a test build and must not become "latest".
+          flags=()
+          [[ "${TAG}" == *-* ]] && flags=(--prerelease)
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "${TAG} — Bleach vs Naruto 3.3 Reborn" --generate-notes
+            gh release create "${TAG}" --title "${TAG} — Bleach vs Naruto 3.3 Reborn" --generate-notes "${flags[@]}"
           fi
+          # The attached installer installs this release by default.
+          sed "s/^VERSION=\"latest\"$/VERSION=\"${TAG}\"/" scripts/install.sh > artifacts/install.sh
+          grep -q "^VERSION=\"${TAG}\"$" artifacts/install.sh
           gh release upload "${TAG}" artifacts/* --clobber

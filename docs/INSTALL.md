@@ -8,6 +8,18 @@ You can also place it at `assets/game.swf` next to the program, or pass `--swf <
 
 ## Linux (`x86_64`)
 
+### Test build 0.2.0-beta.1: one command
+
+For Ubuntu (22.04 or newer), Arch, CachyOS and their derivatives:
+
+```bash
+curl -fsSL https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/download/v0.2.0-beta.1/install.sh | bash
+```
+
+It installs the system libraries (asking for your `sudo` password), the program and a menu entry. If a `game.swf` of the right build is in `~/Downloads` or the current directory, it is set up too; otherwise choose it on first launch, or add `-s -- --swf /path/to/game.swf` after `bash`. The game itself is not downloaded: get the file from the person you play with or use your own copy.
+
+This is a test build: it has not been run on Windows against Linux, between two homes, or with a physical gamepad.
+
 ### 1. Arch Linux (Native `PKGBUILD` / `makepkg` — Recommended for Arch)
 
 On Arch Linux (and derivatives like EndeavourOS / CachyOS / Garuda), the repo ships idiomatic `PKGBUILD` packages under [`packaging/arch/`](../packaging/arch/) managed cleanly by `pacman`:

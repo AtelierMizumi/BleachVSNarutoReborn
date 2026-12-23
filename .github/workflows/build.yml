@@ -41,6 +41,10 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Test the installer
+        if: runner.os == 'Linux'
+        run: bash tests/install.sh
+
       - name: Run workspace tests
         env:
           BVN_SKIP_SWF_TEST: "1"
