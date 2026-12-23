@@ -14,7 +14,7 @@ An online match cannot be paused by opening the F1 menu: the game goes on for yo
 
 ## Input delay and ping
 
-Both computers must know both players' keys before showing a frame, so every key press is held back by a few frames. The host's app measures the connection and chooses this delay when the match starts. The host can fix it by hand under F1 → Settings.
+Both computers must know both players' keys before showing a frame, so every key press is held back by a few frames. The app starts from the measured ping (at least 3 frames, 50 ms) and then follows the connection during the match: up to 6 frames (100 ms) when inputs arrive late, back down after about ten calm seconds. A match that starts above 6 because of a long ping keeps that limit. The host can fix the delay by hand under F1 → Settings.
 
 | Ping | What to expect |
 |---|---|
@@ -22,7 +22,7 @@ Both computers must know both players' keys before showing a frame, so every key
 | 60 to 120 ms | Playable, noticeably heavier |
 | above 120 ms | Sluggish; combos are hard to time |
 
-These ranges are estimates. If the game often shows "Waiting for your opponent", raise the delay by one or two; a wired connection helps more than anything else.
+These ranges are estimates. If the game often shows "Waiting for your opponent", fix the delay at 7 or 8; a wired connection helps more than anything else. The status line (F2) counts pauses in the last minute and says whether the connection or one of the computers caused them.
 
 ## Controls
 

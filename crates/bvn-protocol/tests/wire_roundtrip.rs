@@ -50,6 +50,7 @@ fn control_message_postcard_roundtrip() {
             epoch: 2,
             rng_seed: 0xDEAD_BEEF_CAFE_BABE,
             input_delay: 3,
+            auto_delay: true,
             tick_rate_hz: 60,
         },
         ControlMessage::SyncChecksum {
@@ -76,6 +77,7 @@ fn input_datagram_roundtrip_and_corrupt_bytes() {
         epoch: 1,
         latest_frame: 42,
         history: history_of(&[1, 2, 4, 8]),
+        report: Default::default(),
     };
 
     let encoded = pkt.encode().expect("encode datagram");

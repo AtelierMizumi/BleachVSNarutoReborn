@@ -270,8 +270,12 @@ impl AppRunner {
         }
     }
 
+    fn tick_duration(&self) -> Duration {
+        self.controller.as_ref().map_or(FIXED_DT, |controller| controller.tick_duration())
+    }
+
     fn next_tick(&self) -> Instant {
-        self.last_tick + FIXED_DT.saturating_sub(self.accumulator)
+        self.last_tick + self.tick_duration().saturating_sub(self.accumulator)
     }
 
     fn flush_pending_mouse_move(&mut self) {
@@ -296,8 +300,9 @@ impl AppRunner {
         let now_ms = now.duration_since(self.start_instant).as_millis() as u64;
 
         let mut ticks = 0;
-        while self.accumulator >= FIXED_DT && ticks < 2 {
-            self.accumulator -= FIXED_DT;
+        let tick = self.tick_duration();
+        while self.accumulator >= tick && ticks < 2 {
+            self.accumulator -= tick;
             ticks += 1;
             let Some(ctrl) = &mut self.controller else {
                 continue;

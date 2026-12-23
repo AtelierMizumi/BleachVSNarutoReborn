@@ -8,7 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [0.2.0] - Unreleased
 
 ### Added
-- Lockstep online play: both computers run the game and exchange only inputs, with automatic input delay and a state comparison every second.
+- Lockstep online play: both computers run the game and exchange only inputs, with an input delay that follows the connection during the match and a state comparison every second.
+- The status line counts pauses and names their cause: the connection, this computer or the other one.
 - Rematch in the same room, gamepad support, and a room menu that works without a mouse.
 - Vietnamese interface. `--mute`.
 

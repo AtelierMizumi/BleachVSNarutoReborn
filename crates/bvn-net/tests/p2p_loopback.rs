@@ -56,6 +56,7 @@ async fn handshake_and_input_datagram_burst_over_iroh() {
             epoch: 1,
             rng_seed: 99,
             input_delay: 3,
+            auto_delay: true,
             tick_rate_hz: 60,
         }))
         .unwrap();
@@ -80,6 +81,7 @@ async fn handshake_and_input_datagram_burst_over_iroh() {
             epoch: 1,
             rng_seed: 99,
             input_delay: 3,
+            auto_delay: true,
             tick_rate_hz: 60,
         })
     ));
@@ -90,6 +92,7 @@ async fn handshake_and_input_datagram_burst_over_iroh() {
                 epoch: 1,
                 latest_frame: frame,
                 history: history_of(&[frame as u16, 0, 0, 0]),
+                report: Default::default(),
             }))
             .unwrap();
     }

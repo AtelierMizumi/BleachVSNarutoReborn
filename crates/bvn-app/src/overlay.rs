@@ -6,6 +6,7 @@ use bvn_runtime::{KeyAction, LogicalKey, RenderQuality};
 use egui::{Align, Align2, Color32, CornerRadius, Layout, Margin, RichText, Stroke, Vec2};
 
 use crate::config::{AppConfig, Language, StageResolution};
+use crate::online::StallCause;
 
 const PANEL: Color32 = Color32::from_rgb(20, 18, 17);
 const FIELD: Color32 = Color32::from_rgb(38, 34, 31);
@@ -131,6 +132,9 @@ pub struct OverlayState {
     pub notice: Option<Notice>,
     pub telemetry: NetworkTelemetry,
     pub input_delay: u8,
+    /// Pauses in the last minute, and what caused the latest one.
+    pub pauses_per_minute: u32,
+    pub pause_cause: Option<StallCause>,
     pub waiting_for_peer: bool,
     pub room_code_input: String,
     pub copied: bool,
@@ -552,7 +556,7 @@ fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<Overla
         ui.label(tr(lang, "Độ trễ phím khi tạo phòng", "Input delay when hosting"));
         ui.vertical(|ui| {
             let (mut auto, mut frames) = (config.auto_delay, config.input_delay);
-            let mut changed = ui.checkbox(&mut auto, tr(lang, "Tự chọn theo ping", "Match the connection")).changed();
+            let mut changed = ui.checkbox(&mut auto, tr(lang, "Tự chỉnh theo mạng", "Follow the connection")).changed();
             changed |= ui
                 .add_enabled(!auto, egui::Slider::new(&mut frames, MIN_INPUT_DELAY..=MAX_INPUT_DELAY))
                 .changed();
@@ -589,18 +593,31 @@ fn link_summary(state: &OverlayState, lang: Language) -> String {
         PathKind::Unknown => tr(lang, "đang dò đường", "finding a route"),
     };
     let (ping, delay) = (telemetry.rtt_ms, state.input_delay);
-    match lang {
+    let mut text = match lang {
         Language::Vietnamese => format!("Ping {ping} ms, trễ phím {delay}, {path}"),
         Language::English => format!("Ping {ping} ms, input delay {delay}, {path}"),
+    };
+    if state.pauses_per_minute > 0 {
+        let count = state.pauses_per_minute;
+        let cause = match state.pause_cause {
+            Some(StallCause::ThisComputer) => tr(lang, "máy bạn chậm", "your computer is slow"),
+            Some(StallCause::PeerComputer) => tr(lang, "máy bên kia chậm", "their computer is slow"),
+            _ => tr(lang, "mạng giật", "unstable connection"),
+        };
+        text += &match lang {
+            Language::Vietnamese => format!(", khựng {count} lần/phút ({cause})"),
+            Language::English => format!(", {count} pauses/min ({cause})"),
+        };
     }
+    text
 }
 
 /// Small line between the two energy bars, the only free spot in the game's own HUD.
 fn draw_hud(state: &OverlayState, lang: Language, ctx: &egui::Context) {
     let telemetry = &state.telemetry;
-    let color = if telemetry.rtt_ms > 120 || telemetry.loss_permille >= 50 {
+    let color = if telemetry.rtt_ms > 120 || telemetry.loss_permille >= 50 || state.pauses_per_minute > 10 {
         BAD
-    } else if telemetry.rtt_ms > 70 || telemetry.loss_permille >= 20 {
+    } else if telemetry.rtt_ms > 70 || telemetry.loss_permille >= 20 || state.pauses_per_minute > 2 {
         ACCENT
     } else {
         GOOD

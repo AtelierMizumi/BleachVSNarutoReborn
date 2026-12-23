@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use thiserror::Error;
 
 use crate::wire::{
-    BvnInputMask, INPUT_HISTORY_LEN, InputDatagram, MAX_INPUT_DELAY, MIN_INPUT_DELAY,
+    BvnInputMask, INPUT_HISTORY_LEN, InputDatagram, LinkReport, MAX_INPUT_DELAY, MIN_INPUT_DELAY,
     STALL_TIMEOUT_MS,
 };
 
@@ -11,6 +12,11 @@ use crate::wire::{
 const MAX_LEAD: u32 = 4 * MAX_INPUT_DELAY as u32;
 /// Furthest future checksum accepted from the peer.
 const CHECKSUM_WINDOW: u32 = 600;
+
+/// A stall of any length counts as this many ticks late.
+const MARGIN_LIMIT: i64 = 16;
+/// Margins kept when nobody collects them.
+const MAX_MARGINS: usize = 256;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LockstepError {
@@ -60,6 +66,9 @@ pub struct LockstepSession {
     remote_inputs: BTreeMap<u32, BvnInputMask>,
     last_local_datagram: Option<InputDatagram>,
     wait_started_ms: Option<u64>,
+    /// Passes spent waiting for `current_frame`.
+    waited: u32,
+    margins: Vec<i8>,
     local_checksums: BTreeMap<u32, u64>,
     remote_checksums: BTreeMap<u32, u64>,
 }
@@ -85,6 +94,8 @@ impl LockstepSession {
             remote_inputs: BTreeMap::new(),
             last_local_datagram: None,
             wait_started_ms: None,
+            waited: 0,
+            margins: Vec::new(),
             local_checksums: BTreeMap::new(),
             remote_checksums: BTreeMap::new(),
         };
@@ -102,6 +113,20 @@ impl LockstepSession {
 
     pub fn input_delay(&self) -> u8 {
         self.input_delay
+    }
+
+    /// Changes how far ahead local inputs are scheduled. Inputs carry their frame number, so the
+    /// peer needs no notice and the game cannot diverge. Frames already sent keep their input.
+    pub fn set_input_delay(&mut self, input_delay: u8) -> Result<(), LockstepError> {
+        validate_delay(input_delay)?;
+        self.input_delay = input_delay;
+        Ok(())
+    }
+
+    /// For every remote input since the last call, how many ticks before its use it arrived;
+    /// negative if the game was already waiting for it.
+    pub fn drain_margins(&mut self) -> impl Iterator<Item = i8> + '_ {
+        self.margins.drain(..)
     }
 
     pub fn current_frame(&self) -> u32 {
@@ -148,6 +173,7 @@ impl LockstepSession {
             epoch: self.epoch,
             latest_frame: target,
             history,
+            report: LinkReport { input_delay: self.input_delay, ..LinkReport::default() },
         };
         self.last_local_datagram = Some(pkt);
         pkt
@@ -167,9 +193,13 @@ impl LockstepSession {
             if frame < self.current_frame || frame > self.current_frame.saturating_add(MAX_LEAD) {
                 continue;
             }
-            self.remote_inputs
-                .entry(frame)
-                .or_insert_with(|| BvnInputMask::from_bits_truncate(*bits));
+            if let Entry::Vacant(slot) = self.remote_inputs.entry(frame) {
+                slot.insert(BvnInputMask::from_bits_truncate(*bits));
+                let margin = i64::from(frame - self.current_frame) - i64::from(self.waited);
+                if self.margins.len() < MAX_MARGINS {
+                    self.margins.push(margin.clamp(-MARGIN_LIMIT, MARGIN_LIMIT) as i8);
+                }
+            }
         }
     }
 
@@ -182,6 +212,7 @@ impl LockstepSession {
             self.remote_inputs.get(&frame),
         ) {
             self.wait_started_ms = None;
+            self.waited = 0;
             self.current_frame = frame.saturating_add(1);
 
             let prune_before = self.current_frame.saturating_sub(16);
@@ -195,6 +226,7 @@ impl LockstepSession {
             return StepDecision::Step { frame, p1, p2 };
         }
 
+        self.waited += 1;
         let start = *self.wait_started_ms.get_or_insert(now_ms);
         let elapsed_ms = now_ms.saturating_sub(start);
         if elapsed_ms >= STALL_TIMEOUT_MS {
@@ -234,6 +266,8 @@ impl LockstepSession {
         self.remote_inputs.clear();
         self.last_local_datagram = None;
         self.wait_started_ms = None;
+        self.waited = 0;
+        self.margins.clear();
         self.local_checksums.clear();
         self.remote_checksums.clear();
         self.seed_initial_delay();

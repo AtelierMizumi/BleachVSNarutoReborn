@@ -3,8 +3,8 @@
 //! `netplay_probe host|guest <game.swf> <ticket file> [--seconds N] [--delay N] [--data DIR]`
 //!
 //! Start one of each; they meet through the ticket file. Both press pseudo-random keys and exit
-//! with status 0 only if the match stayed in sync for the whole time. `BVN_NET_SIM=delay,jitter,loss`
-//! (one way, in ms and percent) degrades the connection.
+//! with status 0 only if the match stayed in sync for the whole time. `BVN_NET_SIM=delay,jitter,loss,gap,period`
+//! (one way, in ms and percent) degrades the connection; see `bvn_net::Impairment`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -72,6 +72,7 @@ fn main() {
     let mut playing_since: Option<Instant> = None;
     let (mut frames, mut stalls, mut longest_stall, mut late) = (0u32, 0u32, 0u32, 0u32);
     let mut stall = 0u32;
+    let (mut pauses, mut delay_sum) = (0u32, 0u64);
     let mut dice = if hosting { 0x1234_5678u32 } else { 0x8765_4321 };
     let mut held = BvnInputMask::empty();
     loop {
@@ -100,10 +101,12 @@ fn main() {
             let since = *playing_since.get_or_insert_with(Instant::now);
             if advanced {
                 frames += 1;
+                delay_sum += u64::from(game.state().input_delay);
                 stall = 0;
             } else {
                 stalls += 1;
                 stall += 1;
+                pauses += u32::from(stall == 1 && frames > 600);
                 longest_stall = longest_stall.max(stall);
             }
             if since.elapsed() >= Duration::from_secs(seconds) {
@@ -118,7 +121,7 @@ fn main() {
             eprintln!("{} FAILED: never finished, phase {:?}", args[1], game.state().phase);
             std::process::exit(1);
         }
-        next_tick += TICK;
+        next_tick += game.tick_duration();
         match next_tick.checked_duration_since(Instant::now()) {
             Some(wait) => std::thread::sleep(wait),
             None => {
@@ -128,9 +131,9 @@ fn main() {
         }
     }
     println!(
-        "{} OK: {frames} frames in {seconds}s, delay {}, ping {} ms, waited {stalls} ticks (longest {longest_stall}), late {late}",
+        "{} OK: {frames} frames in {seconds}s, mean delay {:.2}, ping {} ms, {pauses} pauses, waited {stalls} ticks (longest {longest_stall}), late {late}",
         args[1],
-        game.state().input_delay,
+        delay_sum as f64 / f64::from(frames.max(1)),
         game.state().telemetry.rtt_ms,
     );
     // Let the peer reach its own end before the connection drops.

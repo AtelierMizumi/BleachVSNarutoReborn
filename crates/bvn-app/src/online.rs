@@ -1,5 +1,6 @@
 //! Rooms and lockstep matches: both peers run their own copy of the game and exchange only inputs.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -8,7 +9,8 @@ use bvn_net::{
     validate_ticket,
 };
 use bvn_protocol::{
-    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY, LockstepSession,
+    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY, DelayTuner, LinkReport,
+    LockstepSession,
     PROTOCOL_VERSION,
     PlayerRole, StepDecision, SyncStatus, TICK_RATE_HZ, recommended_delay,
 };
@@ -33,6 +35,11 @@ const FIRST_FRAME_TIMEOUT_MS: u64 = 60_000;
 const BOOT_SLICE: Duration = Duration::from_millis(12);
 /// Silence shorter than this is ordinary jitter and not worth a message.
 const WAITING_NOTICE_MS: u64 = 400;
+/// Game loop passes per second below which a computer cannot keep up with the game.
+const SLOW_LOOP_RATE: u8 = 55;
+/// Pauses this early come from the two computers starting at different moments.
+const PAUSE_GRACE_FRAMES: u32 = 120;
+const TICK: Duration = Duration::from_nanos(16_666_667);
 
 struct LoadedSwf {
     bytes: Vec<u8>,
@@ -61,8 +68,59 @@ struct Room {
     game: Option<NetGame>,
 }
 
+/// Why the match paused, as far as this side can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallCause {
+    Connection,
+    ThisComputer,
+    PeerComputer,
+}
+
+/// Pauses and game loop speed over the recent past.
+#[derive(Default)]
+struct LinkHealth {
+    passes: VecDeque<u64>,
+    measuring_since: Option<u64>,
+    pauses: VecDeque<u64>,
+    peer_loop_rate: Option<u8>,
+}
+
+impl LinkHealth {
+    fn pass(&mut self, now_ms: u64) {
+        self.measuring_since.get_or_insert(now_ms);
+        self.passes.push_back(now_ms);
+        while self.passes.front().is_some_and(|at| now_ms - at >= 1000) {
+            self.passes.pop_front();
+        }
+        while self.pauses.front().is_some_and(|at| now_ms - at >= 60_000) {
+            self.pauses.pop_front();
+        }
+    }
+
+    fn loop_rate(&self, now_ms: u64) -> Option<u8> {
+        let measured = now_ms - self.measuring_since?;
+        (measured >= 1000).then(|| self.passes.len().min(255) as u8)
+    }
+
+    fn cause(&self, now_ms: u64) -> StallCause {
+        let slow = |rate: Option<u8>| rate.is_some_and(|rate| rate < SLOW_LOOP_RATE);
+        if slow(self.loop_rate(now_ms)) {
+            StallCause::ThisComputer
+        } else if slow(self.peer_loop_rate) {
+            StallCause::PeerComputer
+        } else {
+            StallCause::Connection
+        }
+    }
+}
+
 struct NetGame {
     lockstep: LockstepSession,
+    /// Absent when the host fixed the input delay.
+    tuner: Option<DelayTuner>,
+    health: LinkHealth,
+    /// Keys pressed during ticks that recorded no input, which happens when the delay goes down.
+    skipped_input: BvnInputMask,
     boot_total: u32,
     boot_done: u32,
     log: MatchLog,
@@ -140,6 +198,14 @@ impl<R: GameRuntime> OnlineController<R> {
     /// Whether the lockstep session, rather than the local keyboard, drives the game.
     pub fn in_online_game(&self) -> bool {
         self.room.as_ref().is_some_and(|room| room.game.is_some())
+    }
+
+    /// Time from one `step` to the next. Slightly longer than a tick while this side's clock runs
+    /// ahead of the peer's.
+    pub fn tick_duration(&self) -> Duration {
+        let game = self.room.as_ref().and_then(|room| room.game.as_ref());
+        let stretch = game.and_then(|game| game.tuner.as_ref()).map_or(1.0, DelayTuner::tick_stretch);
+        TICK.mul_f64(stretch)
     }
 
     /// Redirects config and desync logs, for tests.
@@ -348,6 +414,10 @@ impl<R: GameRuntime> OnlineController<R> {
                     if let Some(game) = self.room.as_mut().and_then(|room| room.game.as_mut()) {
                         if datagram.epoch == game.lockstep.epoch() {
                             game.peer_seen = true;
+                            game.health.peer_loop_rate = datagram.report.loop_rate;
+                            if let Some(tuner) = &mut game.tuner {
+                                tuner.on_report(datagram.report);
+                            }
                         }
                         game.lockstep.ingest_remote_datagram(datagram);
                     }
@@ -390,13 +460,19 @@ impl<R: GameRuntime> OnlineController<R> {
                     room.peer_verified = true;
                 }
             }
-            ControlMessage::SessionStart { epoch, rng_seed, input_delay, tick_rate_hz } => {
+            ControlMessage::SessionStart {
+                epoch,
+                rng_seed,
+                input_delay,
+                auto_delay,
+                tick_rate_hz,
+            } => {
                 let expected = room.role == PlayerRole::GuestP2
                     && room.peer_verified
                     && epoch > room.epoch
                     && tick_rate_hz == TICK_RATE_HZ;
                 if expected {
-                    self.start_game(epoch, rng_seed, input_delay);
+                    self.start_game(epoch, rng_seed, input_delay, auto_delay);
                 }
             }
             // The guest asks for a rematch; only the host picks a seed.
@@ -444,18 +520,20 @@ impl<R: GameRuntime> OnlineController<R> {
         let epoch = room.epoch + 1;
         let rng_seed =
             SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let auto_delay = self.config.auto_delay;
         let input_delay = match_delay(&self.config, &self.overlay.telemetry);
         let start = ControlMessage::SessionStart {
             epoch,
             rng_seed,
             input_delay,
+            auto_delay,
             tick_rate_hz: TICK_RATE_HZ,
         };
         let _ = room.session.try_send(NetCommand::SendControl(start));
-        self.start_game(epoch, rng_seed, input_delay);
+        self.start_game(epoch, rng_seed, input_delay, auto_delay);
     }
 
-    fn start_game(&mut self, epoch: u32, rng_seed: u64, input_delay: u8) {
+    fn start_game(&mut self, epoch: u32, rng_seed: u64, input_delay: u8, auto_delay: bool) {
         let (Some(room), Some(swf)) = (&mut self.room, &self.swf) else {
             return;
         };
@@ -474,6 +552,9 @@ impl<R: GameRuntime> OnlineController<R> {
         room.epoch = epoch;
         room.game = Some(NetGame {
             lockstep,
+            tuner: auto_delay.then(|| DelayTuner::new(input_delay)),
+            health: LinkHealth::default(),
+            skipped_input: BvnInputMask::empty(),
             boot_total,
             boot_done: 0,
             log: MatchLog::new(rng_seed, boot_total),
@@ -482,6 +563,8 @@ impl<R: GameRuntime> OnlineController<R> {
             desynced: false,
         });
         self.overlay.input_delay = input_delay;
+        self.overlay.pauses_per_minute = 0;
+        self.overlay.pause_cause = None;
         self.overlay.notice = None;
         self.overlay.menu_open = false;
         self.overlay.waiting_for_peer = false;
@@ -514,15 +597,45 @@ impl<R: GameRuntime> OnlineController<R> {
         }
         self.overlay.phase = OverlayPhase::Playing;
 
-        if game.lockstep.can_submit_local_input() {
-            game.lockstep.submit_local_input(local_input);
+        game.health.pass(now_ms);
+        let mut margin = None;
+        if let Some(tuner) = &mut game.tuner {
+            let frame = game.lockstep.current_frame();
+            for arrived in game.lockstep.drain_margins() {
+                tuner.on_margin(frame, arrived);
+            }
+            let delay = tuner.update();
+            if delay != game.lockstep.input_delay() && game.lockstep.set_input_delay(delay).is_ok() {
+                tracing::debug!(frame, delay, "input delay follows the connection");
+                self.overlay.input_delay = delay;
+            }
+            margin = tuner.margin();
+        }
+
+        // A longer delay needs several frames of input at once, a shorter one none for a while.
+        let input = BvnInputMask::from_bits_truncate(local_input.bits() | game.skipped_input.bits());
+        game.skipped_input = input;
+        while game.lockstep.can_submit_local_input() {
+            game.lockstep.submit_local_input(input);
+            game.skipped_input = BvnInputMask::empty();
         }
         // Repeated every tick, so a lost packet costs one tick instead of a stall.
-        if let Some(datagram) = game.lockstep.latest_local_datagram() {
+        if let Some(mut datagram) = game.lockstep.latest_local_datagram() {
+            datagram.report = LinkReport {
+                input_delay: game.lockstep.input_delay(),
+                margin,
+                loop_rate: game.health.loop_rate(now_ms),
+            };
             let _ = room.session.try_send(NetCommand::SendInput(datagram));
         }
 
         let StepDecision::Step { frame, p1, p2 } = game.lockstep.advance_if_ready(now_ms) else {
+            // Loading times differ, so waiting for the first frames is not a pause.
+            if game.waiting_since_ms.is_none() && game.lockstep.current_frame() > PAUSE_GRACE_FRAMES {
+                game.health.pauses.push_back(now_ms);
+                self.overlay.pause_cause = Some(game.health.cause(now_ms));
+            }
+            self.overlay.pauses_per_minute = game.health.pauses.len() as u32;
             let waited = now_ms - *game.waiting_since_ms.get_or_insert(now_ms);
             self.overlay.waiting_for_peer = waited >= WAITING_NOTICE_MS;
             let limit =
@@ -533,6 +646,7 @@ impl<R: GameRuntime> OnlineController<R> {
             return false;
         };
         game.waiting_since_ms = None;
+        self.overlay.pauses_per_minute = game.health.pauses.len() as u32;
         self.overlay.waiting_for_peer = false;
         self.runtime.apply_player_inputs(p1, p2);
         self.runtime.tick_fixed();
@@ -611,7 +725,8 @@ fn match_delay(config: &AppConfig, telemetry: &NetworkTelemetry) -> u8 {
         // Nothing measured yet, so a reported ping of 0 ms means nothing.
         DEFAULT_INPUT_DELAY
     } else {
-        recommended_delay(telemetry.rtt_ms, telemetry.jitter_ms)
+        // A short ping says nothing about Wi-Fi jitter, so never start below the default.
+        recommended_delay(telemetry.rtt_ms, telemetry.jitter_ms).max(DEFAULT_INPUT_DELAY)
     }
 }
 
@@ -634,7 +749,25 @@ mod tests {
         let measured =
             NetworkTelemetry { path_kind: PathKind::Direct, rtt_ms: 80, ..Default::default() };
         assert_eq!(match_delay(&config, &measured), recommended_delay(80, measured.jitter_ms));
+        let nearby =
+            NetworkTelemetry { path_kind: PathKind::Direct, rtt_ms: 2, ..Default::default() };
+        assert_eq!(match_delay(&config, &nearby), DEFAULT_INPUT_DELAY);
         let fixed = AppConfig { auto_delay: false, input_delay: 6, ..config };
         assert_eq!(match_delay(&fixed, &measured), 6);
+    }
+
+    #[test]
+    fn pauses_are_blamed_on_the_side_that_runs_slowly() {
+        let run = |own_step_ms: usize, peer_loop_rate| {
+            let mut health = LinkHealth { peer_loop_rate, ..Default::default() };
+            for now in (0..3000).step_by(own_step_ms) {
+                health.pass(now);
+            }
+            health.cause(2999)
+        };
+        assert_eq!(run(16, Some(60)), StallCause::Connection);
+        assert_eq!(run(16, None), StallCause::Connection);
+        assert_eq!(run(16, Some(40)), StallCause::PeerComputer);
+        assert_eq!(run(25, Some(60)), StallCause::ThisComputer);
     }
 }

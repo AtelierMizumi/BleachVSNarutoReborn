@@ -131,3 +131,12 @@ Các nguồn lệch tìm thêm được ngoài mục 4: `Dictionary` duyệt the
 `scrollRect` và tự co ô chữ chỉ được áp dụng khi vẽ khung; giới hạn thời gian khi nạp file.
 
 Giới hạn đã biết: mỗi 10 giây có một lần dọn rác khoảng 35–40 ms, có thể thấy khựng nhẹ.
+
+## 12. Độ trễ phím tự chỉnh (2026-12-23)
+
+Thay cho [rollback](2026-12-23-rollback-design.md), theo yêu cầu không tua lại. Mức chấp nhận: ping tới khoảng 40 ms phải chơi tốt, trên 70 ms được phép kém.
+
+- Phím mang số nhịp, nên mỗi máy tự đổi độ trễ của mình lúc nào cũng được mà không cần báo trước và không thể gây lệch.
+- Mỗi máy đo phím đối thủ đến sớm hơn lúc cần bao nhiêu nhịp, và gửi số đó kèm phím. Tổng hai chiều dưới 1 nhịp thì tăng độ trễ; dư từ 3 nhịp suốt 10 giây thì giảm. Giới hạn 3–6 nhịp.
+- Máy có đồng hồ chạy trước tự chậm lại 1% thay vì đụng chờ liên tục.
+- `PROTOCOL_VERSION` 4: hai người phải dùng cùng phiên bản.

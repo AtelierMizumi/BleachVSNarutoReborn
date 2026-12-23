@@ -1,6 +1,6 @@
 # Rollback cho chơi mạng trên file game gốc
 
-- **Trạng thái:** Bản nháp, chờ duyệt
+- **Trạng thái:** Không duyệt (2026-12-23). Người dùng không muốn tua lại; thay bằng độ trễ phím tự chỉnh, xem mục 12 của thiết kế lockstep. Giữ lại làm tư liệu.
 - **Nối tiếp:** [thiết kế lockstep](2026-12-22-lockstep-on-original-file-design.md). Phần chạy `game.swf` gốc, đồng bộ và phòng chơi giữ nguyên.
 
 ## 1. Vì sao

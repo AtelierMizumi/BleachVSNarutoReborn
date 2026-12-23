@@ -125,6 +125,7 @@ fn ignore_duplicate_and_stale_datagrams() {
         epoch: 0,
         latest_frame: 3,
         history: history_of(&[BvnInputMask::JUMP.bits(), 0, 0, 0]),
+        report: Default::default(),
     };
     host.ingest_remote_datagram(pkt);
     assert!(matches!(
@@ -138,6 +139,7 @@ fn ignore_duplicate_and_stale_datagrams() {
         epoch: 0,
         latest_frame: 2,
         history: history_of(&[BvnInputMask::ULTIMATE.bits(), 0, 0, 0]),
+        report: Default::default(),
     });
 
     // Must not step frame 3 again or step frame 4 without frame 4 local+remote inputs
@@ -206,6 +208,7 @@ fn ignores_stale_epoch_datagram_and_checksum_after_reset() {
         epoch: 1,
         latest_frame: 3,
         history: history_of(&[BvnInputMask::JUMP.bits(), 0, 0, 0]),
+        report: Default::default(),
     });
     assert_eq!(host.advance_if_ready(10), StepDecision::WaitForRemote);
 

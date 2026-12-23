@@ -5,7 +5,7 @@ use thiserror::Error;
 ///
 /// Bump it whenever anything that affects the simulation changes too (Ruffle revision or patches,
 /// boot script, tick order): peers on different versions would desync.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 /// Default lockstep input delay in frames (3 frames = 50 ms at 60 Hz).
 pub const DEFAULT_INPUT_DELAY: u8 = 3;
 /// Minimum allowed lockstep input delay in frames.
@@ -95,6 +95,8 @@ pub enum ControlMessage {
         epoch: u32,
         rng_seed: u64,
         input_delay: u8,
+        /// Both players adapt their delay to the connection during the match.
+        auto_delay: bool,
         tick_rate_hz: u8,
     },
     SyncChecksum {
@@ -120,6 +122,17 @@ impl ControlMessage {
     }
 }
 
+/// What a player tells the other about the connection, alongside the inputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LinkReport {
+    /// Input delay the sender currently uses for its own keys.
+    pub input_delay: u8,
+    /// Ticks to spare with which the receiver's inputs reach the sender, once measured.
+    pub margin: Option<i8>,
+    /// Game loop passes in the last second; clearly below 60 means the sender's computer is slow.
+    pub loop_rate: Option<u8>,
+}
+
 /// Unreliable 60 Hz input packet carrying the latest frame plus every frame the peer may lack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputDatagram {
@@ -127,6 +140,7 @@ pub struct InputDatagram {
     pub latest_frame: u32,
     /// Newest first: `[latest_frame, latest_frame - 1, ...]`.
     pub history: [u16; INPUT_HISTORY_LEN],
+    pub report: LinkReport,
 }
 
 impl InputDatagram {

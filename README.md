@@ -8,7 +8,7 @@ Runs the original *Bleach vs Naruto 3.3* (`game.swf`) on your computer and adds 
 
 - **Same game, two computers.** Both computers run the game and exchange only key presses (*lockstep*). Nobody watches a video stream, so the picture is equally sharp for both players.
 - **No VPN or port forwarding.** Send a room code; [`iroh`](https://github.com/n0-computer/iroh) finds a direct route or falls back to an encrypted relay.
-- **Input delay picked for you** from the measured ping. Lower ping means more responsive controls.
+- **Input delay that follows the connection**, up during jitter and back down when it is calm. Lower ping means more responsive controls.
 - **Checked while you play.** The two games compare their state every second. If they ever differ, the match stops and a replay is saved instead of letting you play two different fights.
 - Keyboard or gamepad, Vietnamese or English.
 

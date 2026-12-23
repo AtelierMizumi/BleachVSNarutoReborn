@@ -109,15 +109,24 @@ pub struct Impairment {
     /// Extra delay between zero and this, different for every packet.
     pub jitter_ms: u32,
     pub loss_percent: u32,
+    /// Every `gap_period_ms`, packets are held for `gap_ms` and then arrive together, as on Wi-Fi.
+    pub gap_ms: u32,
+    pub gap_period_ms: u32,
 }
 
 impl Impairment {
-    /// Parses `delay,jitter,loss` from `BVN_NET_SIM`; absent in normal use.
+    /// Parses `delay,jitter,loss,gap,period` from `BVN_NET_SIM`; absent in normal use.
     fn from_env() -> Option<Self> {
         let value = std::env::var("BVN_NET_SIM").ok()?;
         let mut parts = value.split(',').map(|part| part.trim().parse().unwrap_or(0));
         let mut next = || parts.next().unwrap_or(0);
-        Some(Self { delay_ms: next(), jitter_ms: next(), loss_percent: next() })
+        Some(Self {
+            delay_ms: next(),
+            jitter_ms: next(),
+            loss_percent: next(),
+            gap_ms: next(),
+            gap_period_ms: next(),
+        })
     }
 }
 
@@ -574,6 +583,7 @@ fn spawn_session(
                 let mut ctrl_send = ctrl_send;
                 let impairment = Impairment::from_env();
                 let mut dice = 0x9E37_79B9u32;
+                let sim_start = Instant::now();
                 while let Some(cmd) = cmd_rx.recv().await {
                     match cmd {
                         NetCommand::SendControl(msg) => {
@@ -597,7 +607,12 @@ fn spawn_session(
                                 if dice % 100 < sim.loss_percent {
                                     continue;
                                 }
-                                let wait = sim.delay_ms + (dice >> 8) % (sim.jitter_ms + 1);
+                                let mut wait = sim.delay_ms + (dice >> 8) % (sim.jitter_ms + 1);
+                                if sim.gap_period_ms > 0 {
+                                    let arrival = sim_start.elapsed().as_millis() as u32 + wait;
+                                    let phase = arrival % sim.gap_period_ms;
+                                    wait += sim.gap_ms.saturating_sub(phase);
+                                }
                                 let conn = conn_out.clone();
                                 tokio::spawn(async move {
                                     tokio::time::sleep(Duration::from_millis(wait.into())).await;
