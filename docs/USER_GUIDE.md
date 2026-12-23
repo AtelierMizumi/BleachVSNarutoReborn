@@ -4,8 +4,8 @@
 
 Both players need this app in the same version and the same `game.swf` (3.3).
 
-1. **Host:** press **F1** → **Create room** → **Copy code**, and send the code to your friend.
-2. **Guest:** copy the code, press **F1** → **Paste code and join**.
+1. **Host:** press **F1** → **Create room** → **Copy invitation**, and paste it into a chat with your friend.
+2. **Guest:** copy the whole message, press **F1** → **Paste invitation and join**. The app finds the room code in it.
 3. After a short preparation both of you are at character select. The host is P1 and the guest is P2. Both use the keys shown under F1 → Controls.
 
 **Rematch** (F1) takes both players back to character select in the same room. Closing the room returns you to the normal offline game with your own save data. Online matches start from a clean save on both sides, so unlocks and settings from your own save do not apply there.
@@ -41,7 +41,8 @@ In the room menu, move with the arrow keys or D-pad, confirm with `Enter` or Sou
 
 - **"The two computers have different game.swf files":** one of you has another version of the game. Use the same file on both sides.
 - **"The two computers run different versions of this app":** update both.
-- **"That room code is not valid":** copy the whole code again.
+- **"No room code found":** copy the whole invitation again.
 - **"The two games went out of sync":** the app stopped the match because the two games no longer agreed. Choose **Rematch** to go on. A replay was saved in the `desync` folder of the app's data directory (`~/.local/share/bvn-reborn/desync` on Linux, `%LOCALAPPDATA%\bvn-reborn\desync` on Windows); please attach the files from both computers to a bug report.
+- **"The computers could not connect directly":** the match runs through a relay, which adds a lot of ping. VPNs (including Cloudflare WARP) are the usual cause; turn them off on both sides and rejoin.
 - **Cannot connect:** allow UDP for the app in the firewall on both sides, then try with the other player hosting.
 - **Logs:** start the app with `--debug`.

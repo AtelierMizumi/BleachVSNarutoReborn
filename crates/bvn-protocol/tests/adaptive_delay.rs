@@ -1,7 +1,7 @@
 //! Two sessions with adaptive delay over a simulated connection.
 
 use bvn_protocol::{
-    BvnInputMask, DelayTuner, InputDatagram, LockstepSession, MAX_INPUT_DELAY, PlayerRole,
+    BvnInputMask, DelayTuner, InputDatagram, LinkReport, LockstepSession, MAX_INPUT_DELAY, PlayerRole,
     StepDecision,
 };
 
@@ -189,6 +189,22 @@ fn held_back_packets_neither_deadlock_nor_push_the_delay_past_its_limit() {
     assert!(sides.iter().all(|s| s.delays.iter().all(|d| *d <= 6)));
     let longest = sides.iter().flat_map(|s| &s.stalls).map(|s| s.1).max().unwrap();
     assert!(longest < 30, "paused for {longest} ticks");
+}
+
+#[test]
+fn a_long_ping_gets_past_the_usual_limit() {
+    let mut tuner = DelayTuner::new(3);
+    let run = |tuner: &mut DelayTuner| {
+        for frame in 200..2000 {
+            tuner.on_margin(frame, -2);
+            tuner.on_report(LinkReport { input_delay: 3, margin: Some(-2), loop_rate: None });
+            tuner.update();
+        }
+        tuner.update()
+    };
+    assert_eq!(run(&mut tuner), 6);
+    tuner.allow_for_ping(8);
+    assert_eq!(run(&mut tuner), 8);
 }
 
 #[test]

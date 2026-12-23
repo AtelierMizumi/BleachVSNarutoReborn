@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use bvn_protocol::{ControlMessage, InputDatagram, WireError};
 use iroh::Endpoint;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, FallbackMode, Resolver, TxtRecordData};
-use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use iroh::endpoint::{Connection, RecvStream, RelayMode, SendStream, presets};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -339,6 +339,103 @@ fn sanitize_ticket(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
+/// How long the relays get to answer before a room is opened without them.
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Relays this much slower than the nearest one are left out.
+const RELAY_SLACK: Duration = Duration::from_millis(40);
+
+/// Relays close enough to play through, for players who cannot connect directly.
+///
+/// iroh ranks relays by UDP probes and takes whichever answer. Where a network drops the probe to
+/// the nearest relay, that picks one on another continent, and every key press makes the trip.
+async fn nearby_relays() -> RelayMode {
+    let all = iroh::defaults::prod::default_relay_map();
+    let mut probes = tokio::task::JoinSet::new();
+    for relay in all.relays::<Vec<_>>() {
+        probes.spawn(async move {
+            let host = relay.url.host_str()?.trim_end_matches('.').to_owned();
+            let port = relay.url.port_or_known_default()?;
+            let address = tokio::net::lookup_host((host, port)).await.ok()?.next()?;
+            let mut best = None;
+            for _ in 0..2 {
+                let start = Instant::now();
+                tokio::net::TcpStream::connect(address).await.ok()?;
+                let took = start.elapsed();
+                best = Some(best.map_or(took, |best: Duration| best.min(took)));
+            }
+            Some((relay, best?))
+        });
+    }
+    let mut measured = Vec::new();
+    let deadline = tokio::time::Instant::now() + RELAY_PROBE_TIMEOUT;
+    while let Ok(Some(result)) = tokio::time::timeout_at(deadline, probes.join_next()).await {
+        measured.extend(result.ok().flatten());
+    }
+    let near = within_slack(measured);
+    if near.is_empty() {
+        return RelayMode::Default;
+    }
+    tracing::info!(relays = ?near.iter().map(|relay| relay.url.to_string()).collect::<Vec<_>>(), "nearest relays");
+    RelayMode::Custom(near.into_iter().collect())
+}
+
+/// How long to look for our public address through the far relays.
+const ADDRESS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// The nearest relay may not answer the UDP question that reveals our public address, without
+/// which nobody can connect to us directly. The far ones are asked then, and removed again so that
+/// keys never travel through them. Returns the address to share.
+async fn discover_address(endpoint: &Endpoint) -> iroh::EndpointAddr {
+    use iroh::Watcher as _;
+    let near = endpoint.addr();
+    if near.ip_addrs().any(is_public) || near.relay_urls().next().is_none() {
+        return near;
+    }
+    let mut far = iroh::defaults::prod::default_relay_map().relays::<Vec<_>>();
+    far.retain(|relay| near.relay_urls().all(|url| *url != relay.url));
+    for relay in &far {
+        endpoint.insert_relay(relay.url.clone(), relay.clone()).await;
+    }
+    let mut addresses = endpoint.watch_addr();
+    let found = tokio::time::timeout(ADDRESS_DISCOVERY_TIMEOUT, async {
+        loop {
+            let current = addresses.get();
+            if current.ip_addrs().any(is_public) {
+                return current;
+            }
+            if addresses.updated().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await;
+    for relay in &far {
+        endpoint.remove_relay(&relay.url).await;
+    }
+    let mut shared = near;
+    if let Ok(found) = found {
+        shared.addrs.extend(found.ip_addrs().map(|ip| iroh::TransportAddr::Ip(*ip)));
+    }
+    shared
+}
+
+fn is_public(address: &std::net::SocketAddr) -> bool {
+    match address.ip() {
+        IpAddr::V4(ip) => {
+            let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
+            !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared)
+        }
+        IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    }
+}
+
+fn within_slack<T>(measured: Vec<(T, Duration)>) -> Vec<T> {
+    let Some(best) = measured.iter().map(|(_, took)| *took).min() else {
+        return Vec::new();
+    };
+    measured.into_iter().filter(|(_, took)| *took <= best + RELAY_SLACK).map(|(item, _)| item).collect()
+}
+
 /// Host listener bound to an `iroh` endpoint with automatic hole punching and
 /// public relay fallback.
 pub struct P2pHost {
@@ -351,6 +448,7 @@ impl P2pHost {
     pub async fn bind() -> Result<Self, NetError> {
         let rt_handle = tokio::runtime::Handle::current();
         let endpoint = Endpoint::builder(presets::N0)
+            .relay_mode(nearby_relays().await)
             .dns_resolver(build_dns_resolver())
             .alpns(vec![BVN_ALPN.to_vec()])
             .bind()
@@ -369,7 +467,7 @@ impl P2pHost {
             );
         }
 
-        let addr = ep_ref.addr();
+        let addr = discover_address(ep_ref).await;
         let relays: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
         let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
         tracing::info!(
@@ -474,6 +572,7 @@ impl P2pClient {
 
         let rt_handle = tokio::runtime::Handle::current();
         let endpoint = Endpoint::builder(presets::N0)
+            .relay_mode(nearby_relays().await)
             .dns_resolver(build_dns_resolver())
             .bind()
             .await
@@ -491,6 +590,7 @@ impl P2pClient {
             );
         }
 
+        discover_address(ep_ref).await;
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, ep_ref.connect(peer_addr, BVN_ALPN))
             .await
             .map_err(|_| {
@@ -850,4 +950,17 @@ async fn read_control_frame(recv: &mut RecvStream) -> Result<Option<ControlMessa
         .await
         .map_err(|e| NetError::Io(std::io::Error::other(e)))?;
     Ok(Some(ControlMessage::decode(&payload)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn far_relays_are_left_out() {
+        let ms = Duration::from_millis;
+        let relays = vec![("us", ms(200)), ("asia", ms(40)), ("eu", ms(210)), ("near", ms(75))];
+        assert_eq!(within_slack(relays), ["asia", "near"]);
+        assert!(within_slack::<()>(vec![]).is_empty());
+    }
 }

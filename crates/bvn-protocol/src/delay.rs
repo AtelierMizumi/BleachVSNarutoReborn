@@ -51,6 +51,11 @@ impl DelayTuner {
         }
     }
 
+    /// A long ping needs more delay than the usual limit, whatever the start value was.
+    pub fn allow_for_ping(&mut self, needed: u8) {
+        self.ceiling = CEILING.max(needed).min(MAX_INPUT_DELAY);
+    }
+
     pub fn on_report(&mut self, report: LinkReport) {
         // Old arrivals would have been that much earlier or later with the peer's new delay.
         let shift = report.input_delay as i8 - self.peer.input_delay as i8;

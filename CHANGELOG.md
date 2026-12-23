@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Lockstep online play: both computers run the game and exchange only inputs, with an input delay that follows the connection during the match and a state comparison every second.
 - The status line counts pauses and names their cause: the connection, this computer or the other one.
+- Room menu with steps for inviting and joining, invitations that can be pasted whole, a first-run tour, and a guide that explains how online play works.
 - Rematch in the same room, gamepad support, and a room menu that works without a mouse.
 - Vietnamese interface. `--mute`.
 
@@ -21,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Video streaming from host to guest, sending the game file to a guest, and automatic download of `game.swf`.
 
 ### Fixed
+- Players who cannot connect directly now go through the nearest relay instead of one on another continent.
 - Games no longer slow down over a long session (Ruffle kept every clip whose method had been bound).
 - The game keeps running when its window is covered.
 

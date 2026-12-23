@@ -61,6 +61,8 @@ pub struct AppConfig {
     pub p1_bindings: KeyBindingSet,
     pub p2_bindings: KeyBindingSet,
     pub show_hud: bool,
+    /// The first-run tour was finished or skipped.
+    pub tour_done: bool,
     pub render_quality: RenderQuality,
     pub stage_resolution: StageResolution,
     pub language: Language,
@@ -75,6 +77,7 @@ impl Default for AppConfig {
             p1_bindings: KeyBindingSet::default_p1(),
             p2_bindings: KeyBindingSet::default_p2(),
             show_hud: true,
+            tour_done: false,
             render_quality: RenderQuality::default(),
             stage_resolution: StageResolution::default(),
             language: Language::default(),

@@ -2,7 +2,7 @@
 
 use bvn_app::config::AppConfig;
 use bvn_app::input::{MenuEvent, MenuNavigator};
-use bvn_app::overlay::{OverlayAction, OverlayPhase, OverlayState, OverlayTab, draw_overlay, install_style};
+use bvn_app::overlay::{Notice, OverlayAction, OverlayPhase, OverlayState, OverlayTab, TourStop, draw_overlay, install_style};
 use bvn_protocol::BvnInputMask;
 use egui::{Event, Key, Modifiers, Pos2, Rect, Vec2};
 
@@ -135,4 +135,41 @@ fn gamepad_buttons_become_menu_events_once_per_press() {
     assert_eq!(navigator.update(BvnInputMask::empty()), []);
     assert_eq!(navigator.update(BvnInputMask::JUMP), [MenuEvent::Key(Key::Enter)]);
     assert_eq!(navigator.update(BvnInputMask::DASH), [MenuEvent::Close]);
+}
+
+#[test]
+fn the_tour_runs_to_its_end_with_confirm_alone_and_presses_nothing_underneath() {
+    let mut menu = Menu::open(OverlayPhase::Offline);
+    menu.state.tour = Some(0);
+    menu.frame(vec![]);
+    let mut actions = Vec::new();
+    for _ in 0..TourStop::ALL.len() {
+        actions.extend(menu.press(Key::Enter));
+    }
+    assert_eq!(actions, [OverlayAction::FinishTour]);
+    assert_eq!(menu.state.tour, None);
+}
+
+#[test]
+fn the_tour_can_be_skipped_and_arrows_stay_on_it() {
+    let mut menu = Menu::open(OverlayPhase::Offline);
+    menu.state.tour = Some(0);
+    menu.frame(vec![]);
+    for key in [Key::ArrowDown, Key::ArrowUp, Key::ArrowLeft, Key::ArrowUp] {
+        menu.press(key);
+    }
+    assert_eq!(menu.state.tour, Some(0));
+    menu.press(Key::ArrowRight);
+    assert_eq!(menu.press(Key::Enter), [OverlayAction::FinishTour]);
+}
+
+#[test]
+fn an_error_is_shown_before_the_tour() {
+    let mut menu = Menu::open(OverlayPhase::Offline);
+    menu.state.tour = Some(0);
+    menu.state.show_notice(Notice::BadRoomCode);
+    for _ in 0..3 {
+        menu.frame(vec![]);
+    }
+    assert_eq!(menu.press(Key::Enter), [OverlayAction::HostRoom]);
 }

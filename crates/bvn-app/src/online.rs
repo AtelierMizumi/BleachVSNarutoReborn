@@ -167,7 +167,10 @@ impl<R: GameRuntime> OnlineController<R> {
         if let Some(path) = swf_path {
             controller.load_swf(&path);
         }
-        controller.overlay.menu_open = controller.swf.is_none();
+        if !controller.config.tour_done {
+            controller.overlay.tour = Some(0);
+        }
+        controller.overlay.menu_open = controller.swf.is_none() || !controller.config.tour_done;
         controller
     }
 
@@ -230,6 +233,7 @@ impl<R: GameRuntime> OnlineController<R> {
         match result {
             Ok(bytes) => {
                 let blake3 = *blake3::hash(&bytes).as_bytes();
+                self.overlay.game_id = Some(short_id(&blake3));
                 self.swf = Some(LoadedSwf { bytes, blake3 });
                 self.config.last_swf_path =
                     Some(std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
@@ -252,6 +256,7 @@ impl<R: GameRuntime> OnlineController<R> {
                 }
                 self.leave_room("left");
                 self.overlay.notice = None;
+                self.overlay.hosting = true;
                 self.overlay.phase = OverlayPhase::CreatingRoom;
                 let (tx, events) = bounded(4);
                 let task = self.tokio_rt.spawn(async move {
@@ -276,12 +281,13 @@ impl<R: GameRuntime> OnlineController<R> {
                     self.overlay.show_notice(Notice::NeedGameFile);
                     return;
                 }
-                if validate_ticket(&code).is_err() {
+                let Some(code) = find_room_code(&code) else {
                     self.overlay.show_notice(Notice::BadRoomCode);
                     return;
-                }
+                };
                 self.leave_room("left");
                 self.overlay.notice = None;
+                self.overlay.hosting = false;
                 self.overlay.phase = OverlayPhase::Joining;
                 let (tx, events) = bounded(2);
                 let task = self.tokio_rt.spawn(async move {
@@ -336,6 +342,10 @@ impl<R: GameRuntime> OnlineController<R> {
             }
             OverlayAction::SetLanguage(language) => {
                 self.config.language = language;
+                self.save_config();
+            }
+            OverlayAction::FinishTour => {
+                self.config.tour_done = true;
                 self.save_config();
             }
             OverlayAction::SetHud(show) => {
@@ -409,7 +419,17 @@ impl<R: GameRuntime> OnlineController<R> {
         while let Some(event) = self.room.as_mut().and_then(|room| room.session.try_recv()) {
             match event {
                 NetEvent::Connected { .. } => {}
-                NetEvent::Telemetry(telemetry) => self.overlay.telemetry = telemetry,
+                NetEvent::Telemetry(telemetry) => {
+                    if let Some(tuner) = self
+                        .room
+                        .as_mut()
+                        .and_then(|room| room.game.as_mut())
+                        .and_then(|game| game.tuner.as_mut())
+                    {
+                        tuner.allow_for_ping(recommended_delay(telemetry.rtt_ms, 0));
+                    }
+                    self.overlay.telemetry = telemetry;
+                }
                 NetEvent::Input(datagram) => {
                     if let Some(game) = self.room.as_mut().and_then(|room| room.game.as_mut()) {
                         if datagram.epoch == game.lockstep.epoch() {
@@ -718,6 +738,21 @@ impl<R: GameRuntime> OnlineController<R> {
     }
 }
 
+/// Finds the room code in whatever the player pasted: the bare code or a whole invitation.
+pub fn find_room_code(text: &str) -> Option<String> {
+    text.split_whitespace()
+        .find(|word| validate_ticket(word).is_ok())
+        .map(str::to_owned)
+        // Some chat apps break the code over several lines.
+        .or_else(|| validate_ticket(text).is_ok().then(|| text.to_owned()))
+}
+
+/// First bytes of a file hash in a form that is easy to read out, such as `3F9A-12C7`.
+fn short_id(blake3: &[u8; 32]) -> String {
+    let [a, b, c, d, ..] = blake3;
+    format!("{a:02X}{b:02X}-{c:02X}{d:02X}")
+}
+
 fn match_delay(config: &AppConfig, telemetry: &NetworkTelemetry) -> u8 {
     if !config.auto_delay {
         config.input_delay
@@ -739,6 +774,8 @@ impl<R: GameRuntime> Drop for OnlineController<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Language;
+    use crate::overlay::invitation;
 
     #[test]
     fn an_unmeasured_link_gets_the_default_delay() {
@@ -769,5 +806,21 @@ mod tests {
         assert_eq!(run(16, None), StallCause::Connection);
         assert_eq!(run(16, Some(40)), StallCause::PeerComputer);
         assert_eq!(run(25, Some(60)), StallCause::ThisComputer);
+    }
+
+    #[test]
+    fn room_code_is_found_in_a_pasted_invitation() {
+        let tokio = tokio::runtime::Runtime::new().unwrap();
+        let ticket = tokio.block_on(async { P2pHost::bind().await.unwrap().ticket() });
+        for language in [Language::Vietnamese, Language::English] {
+            let message = invitation(language, &ticket, Some("3F9A-12C7"));
+            assert_eq!(find_room_code(&message).as_deref(), Some(ticket.as_str()));
+            let quoted = format!("[11:42] An: {}  \nnhanh nha", message.replace('\n', "\r\n"));
+            assert_eq!(find_room_code(&quoted).as_deref(), Some(ticket.as_str()));
+        }
+        let (start, end) = ticket.split_at(40);
+        assert!(find_room_code(&format!("{start}\n{end}")).is_some());
+        assert_eq!(find_room_code("chào, tối nay chơi không?"), None);
+        assert_eq!(find_room_code(""), None);
     }
 }

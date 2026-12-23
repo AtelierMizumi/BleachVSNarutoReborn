@@ -3,13 +3,17 @@
 use std::io::Write;
 
 use bvn_app::config::{AppConfig, Language};
-use bvn_app::overlay::{Notice, OverlayPhase, OverlayState, OverlayTab, draw_overlay, install_style};
+use bvn_app::overlay::{GuidePage, Notice, OverlayPhase, OverlayState, OverlayTab, draw_overlay, install_style};
+use bvn_app::online::StallCause;
 use bvn_net::{NetworkTelemetry, PathKind};
 use bvn_runtime::KeyAction;
 use egui::{Pos2, Rect, Vec2};
 
-const W: u32 = 1024;
-const H: u32 = 768;
+// The smallest window the app opens with, so anything that does not fit shows up here.
+const W: u32 = 800;
+const H: u32 = 600;
+/// Bytes per row in the readback buffer, padded as the GPU requires.
+const ROW: u32 = (W * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 
 fn main() {
@@ -33,6 +37,7 @@ fn main() {
     let base = OverlayState {
         menu_open: true,
         input_delay: 3,
+        game_id: Some("3F9A-12C7".into()),
         telemetry: NetworkTelemetry {
             path_kind: PathKind::Direct,
             rtt_ms: 42,
@@ -43,16 +48,41 @@ fn main() {
     let ticket = "endpointabq2x7k4m9c8v1n6b3z5".repeat(8);
     let english = AppConfig { language: Language::English, ..Default::default() };
     let vi = AppConfig::default();
+    let playing = OverlayState { phase: OverlayPhase::Playing, ..base.clone() };
+    let guide = |guide| OverlayState { tab: OverlayTab::Guide, guide, ..base.clone() };
+    let waiting = OverlayState { phase: OverlayPhase::WaitingForGuest { ticket }, hosting: true, ..base.clone() };
+    let shaky = OverlayState {
+        pauses_per_minute: 7,
+        pause_cause: Some(StallCause::Connection),
+        input_delay: 6,
+        ..playing.clone()
+    };
     let states = [
-        ("1-no-file", OverlayState { notice: None, ..base.clone() }, &vi, false),
-        ("2-offline", base.clone(), &vi, true),
-        ("3-waiting", OverlayState { phase: OverlayPhase::WaitingForGuest { ticket }, ..base.clone() }, &vi, true),
-        ("4-in-room", OverlayState { phase: OverlayPhase::Playing, notice: Some(Notice::Desync), ..base.clone() }, &vi, true),
-        ("5-controls", OverlayState { tab: OverlayTab::Controls, rebinding: Some(KeyAction::Dash), ..base.clone() }, &vi, true),
-        ("6-settings", OverlayState { tab: OverlayTab::Settings, ..base.clone() }, &vi, true),
-        ("7-hud", OverlayState { phase: OverlayPhase::Playing, menu_open: false, ..base.clone() }, &vi, true),
-        ("8-starting", OverlayState { phase: OverlayPhase::Starting { percent: 63 }, menu_open: false, ..base.clone() }, &vi, true),
-        ("9-english", base.clone(), &english, true),
+        ("01-no-file", base.clone(), &vi, false),
+        ("02-start", base.clone(), &vi, true),
+        ("03-tour-1", OverlayState { tour: Some(0), ..base.clone() }, &vi, true),
+        ("04-tour-3", OverlayState { tour: Some(2), ..base.clone() }, &vi, true),
+        ("05-tour-5", OverlayState { tour: Some(4), ..base.clone() }, &vi, true),
+        ("06-invite", waiting.clone(), &vi, true),
+        ("07-invited", OverlayState { copied: true, ..waiting }, &vi, true),
+        ("08-joining", OverlayState { phase: OverlayPhase::Joining, ..base.clone() }, &vi, true),
+        ("09-bad-code", OverlayState { notice: Some(Notice::BadRoomCode), ..base.clone() }, &vi, true),
+        ("10-failed", OverlayState { notice: Some(Notice::ConnectionFailed("timed out after 20 s".into())), ..base.clone() }, &vi, true),
+        ("11-room", playing.clone(), &vi, true),
+        ("12-room-shaky", shaky.clone(), &vi, true),
+        ("12b-relayed", OverlayState { telemetry: NetworkTelemetry { path_kind: PathKind::Relayed, rtt_ms: 190, ..Default::default() }, input_delay: 8, ..playing.clone() }, &vi, true),
+        ("13-desync", OverlayState { notice: Some(Notice::Desync), ..playing.clone() }, &vi, true),
+        ("14-guide-first", guide(GuidePage::FirstMatch), &vi, true),
+        ("15-guide-how", guide(GuidePage::HowItWorks), &vi, true),
+        ("16-guide-trouble", guide(GuidePage::Trouble), &vi, true),
+        ("17-controls", OverlayState { tab: OverlayTab::Controls, rebinding: Some(KeyAction::Dash), ..base.clone() }, &vi, true),
+        ("18-settings", OverlayState { tab: OverlayTab::Settings, ..base.clone() }, &vi, true),
+        ("19-hud", OverlayState { menu_open: false, ..playing }, &vi, true),
+        ("20-hud-shaky", OverlayState { menu_open: false, ..shaky }, &vi, true),
+        ("21-starting", OverlayState { phase: OverlayPhase::Starting { percent: 63 }, menu_open: false, ..base.clone() }, &vi, true),
+        ("22-english", base.clone(), &english, true),
+        ("23-english-how", guide(GuidePage::HowItWorks), &english, true),
+        ("24-english-room", OverlayState { phase: OverlayPhase::Playing, ..base.clone() }, &english, true),
     ];
 
     for (name, mut state, config, has_swf) in states {
@@ -94,7 +124,7 @@ fn main() {
         });
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: u64::from(W * H * 4),
+            size: u64::from(ROW * H),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -126,7 +156,7 @@ fn main() {
                 buffer: &buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(W * 4),
+                    bytes_per_row: Some(ROW),
                     rows_per_image: None,
                 },
             },
@@ -138,7 +168,11 @@ fn main() {
         let pixels = buffer.slice(..).get_mapped_range().unwrap();
         let mut file = std::fs::File::create(dir.join(format!("{name}.ppm"))).unwrap();
         write!(file, "P6\n{W} {H}\n255\n").unwrap();
-        let rgb: Vec<u8> = pixels.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let rgb: Vec<u8> = pixels
+            .chunks(ROW as usize)
+            .flat_map(|row| row[..W as usize * 4].as_chunks::<4>().0)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
         file.write_all(&rgb).unwrap();
     }
 }

@@ -140,3 +140,14 @@ Thay cho [rollback](2026-12-23-rollback-design.md), theo yêu cầu không tua l
 - Mỗi máy đo phím đối thủ đến sớm hơn lúc cần bao nhiêu nhịp, và gửi số đó kèm phím. Tổng hai chiều dưới 1 nhịp thì tăng độ trễ; dư từ 3 nhịp suốt 10 giây thì giảm. Giới hạn 3–6 nhịp.
 - Máy có đồng hồ chạy trước tự chậm lại 1% thay vì đụng chờ liên tục.
 - `PROTOCOL_VERSION` 4: hai người phải dùng cùng phiên bản.
+
+## 13. Sẵn sàng phát hành (2026-12-23)
+
+| Hạng mục | Kết quả |
+|---|---|
+| Cùng một mạng, hai container | Nối thẳng, phím trễ khoảng 3 nhịp, không lệch |
+| Hai mạng tách biệt, mỗi bên sau NAT, máy đang bật WARP | Vào phòng được, không lệch, nhưng phải qua relay: ping khoảng 190 ms, khoảng 46 fps khi máy đang tải nặng. Chưa đạt mức chơi tốt |
+| Chọn relay | Tự đo và dùng relay gần nhất. Trước đó chọn nhầm relay ở Mỹ, ping 546 ms |
+| Giao diện | Các bước mời và vào phòng, lời mời dán nguyên khối, hướng dẫn lần đầu, trang giải thích; dùng được không cần chuột |
+
+**Còn thiếu trước khi phát hành:** một trận giữa hai nhà thật không bật VPN; bản Windows chạy thật và khớp với Linux; tay cầm thật.
