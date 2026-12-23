@@ -35,9 +35,11 @@ impl Menu {
         };
         let mut actions = Vec::new();
         let config = AppConfig::default();
-        let _ = self.ctx.run_ui(input, |ui| {
+        let mut output = self.ctx.run_ui(input, |ui| {
             actions.extend(draw_overlay(&mut self.state, &config, true, ui.ctx()));
         });
+        // Nothing is drawn here, and egui's debug builds object to font images nobody took.
+        output.textures_delta.clear();
         actions
     }
 
