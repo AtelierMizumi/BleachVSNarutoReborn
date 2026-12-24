@@ -8,6 +8,9 @@
 
 ---
 
+> [!NOTE]
+> The next version works differently: both players run their own copy of the game and exchange only key presses, instead of the host streaming video. Try the [v0.2.0 beta](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/tag/v0.2.0-beta.1) or read about it in [pull request 1](https://github.com/AtelierMizumi/BleachVSNarutoReborn/pull/1). This page describes v0.1.
+
 ## Highlights
 
 - **1:1 Original Gameplay Fidelity:** Powered by [`ruffle_core`](https://github.com/ruffle-rs/ruffle) + `wgpu` + `egui` at the original `800×600` stage and `30 FPS` Flash timing—all 59 fighters, 37 assists, and 15 stages work identically.
