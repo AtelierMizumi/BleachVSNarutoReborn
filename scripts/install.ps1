@@ -10,7 +10,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
 $Repo = "AtelierMizumi/BleachVSNarutoReborn"
 $AppName = "Bleach vs Naruto 3.3 Reborn"
@@ -27,7 +27,7 @@ function Remove-UserPathEntry {
     $Current = [Environment]::GetEnvironmentVariable("Path", "User")
     if ([string]::IsNullOrEmpty($Current)) { return }
     $Normalized = $Entry.TrimEnd("\")
-    $Filtered = ($Current -split ";" | Where-Object {
+    $Filtered = @($Current -split ";" | Where-Object {
         $_.Trim() -ne "" -and ($_.Trim().TrimEnd("\") -ine $Normalized)
     })
     [Environment]::SetEnvironmentVariable("Path", ($Filtered -join ";"), "User")
@@ -38,11 +38,11 @@ function Add-UserPathEntry {
     $Current = [Environment]::GetEnvironmentVariable("Path", "User")
     $Parts = @()
     if (-not [string]::IsNullOrEmpty($Current)) {
-        $Parts = $Current -split ";" | Where-Object { $_.Trim() -ne "" }
+        $Parts = @($Current -split ";" | Where-Object { $_.Trim() -ne "" })
     }
     $Normalized = $Entry.TrimEnd("\")
     foreach ($p in $Parts) {
-        if ($p.Trim().TrimEnd("\") -ie $Normalized) {
+        if ($p.Trim().TrimEnd("\") -ieq $Normalized) {
             return
         }
     }
@@ -77,14 +77,14 @@ if ($Uninstall) {
         Write-Log "Preserved cached game.swf, config, and saves (pass -Purge to delete them)."
     }
     Write-Log "Uninstall complete."
-    exit 0
+    return
 }
 
 if ($Version -eq "latest") {
     if ($DryRun) {
         Write-Log "[dry-run] Would resolve latest release from https://api.github.com/repos/$Repo/releases/latest"
     } else {
-        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json" }
+        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ Accept = "application/vnd.github+json"; "User-Agent" = "bvn-reborn-installer" } -UseBasicParsing
         $Version = $Release.tag_name
         if ([string]::IsNullOrWhiteSpace($Version)) {
             throw "Could not resolve latest release tag. Pass -Version v0.2.0 explicitly."
@@ -100,13 +100,15 @@ if ($DryRun) {
     Write-Log "[dry-run] Would verify SHA-256 and extract to $InstallDir"
     if (-not $NoPath) { Write-Log "[dry-run] Would add $InstallDir to User PATH" }
     if (-not $NoShortcut) { Write-Log "[dry-run] Would create shortcut $ShortcutPath" }
-    exit 0
+    return
 }
 
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("bvn-install-" + [Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $TmpDir -Force | Out-Null
+$PrevProgressPreference = $ProgressPreference
 
 try {
+    $ProgressPreference = "SilentlyContinue"
     $ZipPath = Join-Path $TmpDir $PkgName
     $SumsPath = Join-Path $TmpDir "SHA256SUMS-windows-x86_64.txt"
 
@@ -120,7 +122,7 @@ try {
             $ExpectedHash = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
             $ActualHash = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualHash -ne $ExpectedHash) {
-                throw "SHA-256 mismatch for $PkgName`: expected $ExpectedHash, got $ActualHash"
+                throw "SHA-256 mismatch for ${PkgName}: expected $ExpectedHash, got $ActualHash"
             }
             Write-Log "SHA-256 verified: $ActualHash"
         }
@@ -160,5 +162,6 @@ try {
     Write-Log "Done! Open a new terminal and run 'bvn-reborn', or launch from the Start Menu."
     Write-Log "On first launch, choose your own Bleach vs Naruto 3.3 game.swf. Both players need the same file."
 } finally {
+    $ProgressPreference = $PrevProgressPreference
     Remove-Item -LiteralPath $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
