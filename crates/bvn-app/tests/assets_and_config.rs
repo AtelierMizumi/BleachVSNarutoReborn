@@ -119,6 +119,39 @@ fn app_config_toml_roundtrip_and_delay_clamping() {
 }
 
 #[test]
+fn app_config_persists_network_options_and_normalizes_custom_relay() {
+    let dir = tempdir().unwrap();
+    let cfg_path = dir.path().join("config.toml");
+
+    // Legacy TOML without network fields keeps safe defaults.
+    std::fs::write(&cfg_path, "input_delay = 3\n").unwrap();
+    let legacy = AppConfig::load_from(&cfg_path).unwrap();
+    assert!(!legacy.direct_only);
+    assert_eq!(legacy.custom_relay_url, None);
+
+    let cfg = AppConfig {
+        direct_only: true,
+        custom_relay_url: Some("  https://relay.example.com  ".into()),
+        ..Default::default()
+    };
+    cfg.save_to(&cfg_path).unwrap();
+    let loaded = AppConfig::load_from(&cfg_path).unwrap();
+    assert!(loaded.direct_only);
+    assert_eq!(
+        loaded.custom_relay_url.as_deref(),
+        Some("https://relay.example.com")
+    );
+
+    let blank_relay = AppConfig {
+        custom_relay_url: Some("   ".into()),
+        ..Default::default()
+    };
+    blank_relay.save_to(&cfg_path).unwrap();
+    let loaded_blank = AppConfig::load_from(&cfg_path).unwrap();
+    assert_eq!(loaded_blank.custom_relay_url, None);
+}
+
+#[test]
 fn focus_loss_flushes_active_keys() {
     let mut state = InputState::new(KeyBindingSet::default_p1(), KeyBindingSet::default_p2());
     state.handle_key_event(LogicalKey::W, true);

@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use bvn_net::{
-    NetCommand, NetError, NetEvent, P2pClient, P2pHost, PeerSession, build_dns_resolver,
-    validate_ticket,
+    NetCommand, NetError, NetEvent, NetworkOptions, P2pClient, P2pHost, PathKind, PeerSession,
+    build_dns_resolver, validate_ticket,
 };
 use bvn_protocol::{ControlMessage, InputDatagram};
 
@@ -223,4 +223,88 @@ async fn joining_another_app_version_is_reported_as_such() {
     let result = P2pClient::connect(&ticket).await.map(|_| ());
     assert!(matches!(result, Err(NetError::VersionMismatch)), "{result:?}");
     accept.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_only_loopback_connects_without_relays() {
+    let host = P2pHost::bind_with(NetworkOptions {
+        direct_only: true,
+        custom_relay_url: None,
+    })
+    .await
+    .expect("bind direct-only host");
+    let ticket = host.ticket();
+    let decoded =
+        <iroh_tickets::endpoint::EndpointTicket as iroh_tickets::Ticket>::decode_string(&ticket)
+            .expect("decode ticket");
+    assert!(
+        decoded.endpoint_addr().relay_urls().next().is_none(),
+        "direct-only ticket must not carry relay URLs"
+    );
+
+    let accept_task = tokio::spawn(async move { host.accept().await });
+    // Even with default options, a relay-free ticket must automatically connect directly.
+    let mut client = P2pClient::connect(&ticket)
+        .await
+        .expect("client connects directly to relay-free ticket");
+    let mut server = accept_task.await.unwrap().expect("host accepts direct client");
+
+    server
+        .try_send(NetCommand::SendControl(ControlMessage::ResyncRequest))
+        .unwrap();
+    let _ = drain_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, NetEvent::Control(ControlMessage::ResyncRequest))
+    });
+
+    client
+        .try_send(NetCommand::SendInput(InputDatagram {
+            epoch: 1,
+            latest_frame: 4,
+            history: history_of(&[1, 2, 3]),
+            report: Default::default(),
+        }))
+        .unwrap();
+    let _ = drain_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, NetEvent::Input(_))
+    });
+
+    let telemetry = drain_until(&mut server, Duration::from_secs(5), |ev| {
+        matches!(ev, NetEvent::Telemetry(t) if t.path_kind == PathKind::Direct)
+    });
+    assert!(matches!(
+        telemetry,
+        NetEvent::Telemetry(t) if t.path_kind == PathKind::Direct
+    ));
+
+    server.shutdown();
+    client.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_only_client_strips_relays_and_connects_directly() {
+    let host = P2pHost::bind().await.expect("bind normal host");
+    let ticket = host.ticket();
+    let accept_task = tokio::spawn(async move { host.accept().await });
+
+    let mut client = P2pClient::connect_with(
+        &ticket,
+        NetworkOptions {
+            direct_only: true,
+            custom_relay_url: None,
+        },
+    )
+    .await
+    .expect("direct-only client connects over direct loopback");
+    let mut server = accept_task.await.unwrap().expect("host accepts client");
+
+    let telemetry = drain_until(&mut client, Duration::from_secs(5), |ev| {
+        matches!(ev, NetEvent::Telemetry(t) if t.path_kind == PathKind::Direct)
+    });
+    assert!(matches!(
+        telemetry,
+        NetEvent::Telemetry(t) if t.path_kind == PathKind::Direct
+    ));
+
+    server.shutdown();
+    client.shutdown();
 }

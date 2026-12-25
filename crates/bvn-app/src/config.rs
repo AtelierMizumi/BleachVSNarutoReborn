@@ -58,6 +58,10 @@ pub struct AppConfig {
     pub auto_delay: bool,
     /// Input delay used when `auto_delay` is off.
     pub input_delay: u8,
+    /// Skip internet relays and connect strictly over LAN, Tailscale/ZeroTier, or direct IP.
+    pub direct_only: bool,
+    /// Optional custom `iroh-relay` HTTPS URL used instead of public n0 relays.
+    pub custom_relay_url: Option<String>,
     pub p1_bindings: KeyBindingSet,
     pub p2_bindings: KeyBindingSet,
     pub show_hud: bool,
@@ -74,6 +78,8 @@ impl Default for AppConfig {
         Self {
             auto_delay: true,
             input_delay: DEFAULT_INPUT_DELAY,
+            direct_only: false,
+            custom_relay_url: None,
             p1_bindings: KeyBindingSet::default_p1(),
             p2_bindings: KeyBindingSet::default_p2(),
             show_hud: true,
@@ -89,6 +95,11 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn clamp(&mut self) {
         self.input_delay = self.input_delay.clamp(MIN_INPUT_DELAY, MAX_INPUT_DELAY);
+        self.custom_relay_url = self
+            .custom_relay_url
+            .take()
+            .map(|url| url.trim().to_owned())
+            .filter(|url| !url.is_empty());
     }
 
     pub fn load_from(path: &Path) -> Result<Self, ConfigError> {

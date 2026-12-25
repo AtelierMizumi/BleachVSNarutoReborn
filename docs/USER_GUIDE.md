@@ -24,6 +24,17 @@ Both computers must know both players' keys before showing a frame, so every key
 
 These ranges are estimates. If the game often shows "Waiting for your opponent", fix the delay at 7 or 8; a wired connection helps more than anything else. The status line (F2) counts pauses in the last minute and says whether the connection or one of the computers caused them.
 
+## Direct mode (LAN / Tailscale) and custom relay
+
+By default, the app uses `iroh` relays only to introduce both computers and then upgrades to a direct UDP path (up to 4 seconds are given during room setup for this upgrade to complete before locking the initial delay). The **F2** status line shows **`(Direct)`** or **`(Relay)`** next to the ping.
+
+If your network forces traffic through a relay with high ping, or if both players are on the same router/LAN:
+
+- **Direct only — LAN / Tailscale** (`F1 → Settings`): skips internet relays completely and uses LAN, Tailscale, ZeroTier, or port-forwarded IP addresses. When the host creates a room in this mode, the waiting screen shows whether a Tailscale IP (`100.x.y.z`) or only a LAN IP was detected. Guests pasting a relay-free invitation automatically switch to direct mode.
+- **Custom relay** (`F1 → Settings`): enter your own `iroh-relay` HTTPS URL (`https://...`) to replace the default public relays. Leave empty for automatic nearest-relay selection.
+
+For step-by-step Tailscale setup (using free separate accounts via *Share machine*) and LAN play, see [docs/TAILSCALE_SETUP.md](TAILSCALE_SETUP.md).
+
 ## Controls
 
 | Action | You (online, or P1 offline) | P2 on the same computer | Gamepad |
@@ -43,6 +54,6 @@ In the room menu, move with the arrow keys or D-pad, confirm with `Enter` or Sou
 - **"The two computers run different versions of this app":** update both.
 - **"No room code found":** copy the whole invitation again.
 - **"The two games went out of sync":** the app stopped the match because the two games no longer agreed. Choose **Rematch** to go on. A replay was saved in the `desync` folder of the app's data directory (`~/.local/share/bvn-reborn/desync` on Linux, `%LOCALAPPDATA%\bvn-reborn\desync` on Windows); please attach the files from both computers to a bug report.
-- **"The computers could not connect directly":** the match runs through a relay, which adds a lot of ping. VPNs (including Cloudflare WARP) are the usual cause; turn them off on both sides and rejoin.
+- **"The computers could not connect directly":** the match runs through a relay, which adds a lot of ping. VPNs (including Cloudflare WARP) are the usual cause; turn them off on both sides and rejoin. If strict NAT/CGNAT still blocks hole-punching, use **Tailscale** with **Direct only — LAN / Tailscale** enabled (see [docs/TAILSCALE_SETUP.md](TAILSCALE_SETUP.md)).
 - **Cannot connect:** allow UDP for the app in the firewall on both sides, then try with the other player hosting.
 - **Logs:** start the app with `--debug`.

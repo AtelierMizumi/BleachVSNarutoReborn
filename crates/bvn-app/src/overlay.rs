@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use bvn_net::{NetworkTelemetry, PathKind};
+use bvn_net::{DirectAddrSummary, NetworkTelemetry, PathKind};
 use bvn_protocol::{MAX_INPUT_DELAY, MIN_INPUT_DELAY};
 use bvn_runtime::{KeyAction, LogicalKey, RenderQuality};
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, Margin, Pos2, Rect, RichText, Stroke, Vec2};
@@ -65,6 +65,7 @@ pub enum GuidePage {
     #[default]
     FirstMatch,
     HowItWorks,
+    DirectTailscale,
     Trouble,
 }
 
@@ -177,6 +178,8 @@ pub enum OverlayAction {
     SetBinding(KeyAction, LogicalKey),
     ResetBindings,
     SetDelay { auto: bool, frames: u8 },
+    SetDirectOnly(bool),
+    SetCustomRelay(Option<String>),
     SetRenderQuality(RenderQuality),
     SetStageResolution(StageResolution),
     SetLanguage(Language),
@@ -192,12 +195,14 @@ pub struct OverlayState {
     pub tab: OverlayTab,
     pub notice: Option<Notice>,
     pub telemetry: NetworkTelemetry,
+    pub direct_summary: DirectAddrSummary,
     pub input_delay: u8,
     /// Pauses in the last minute, and what caused the latest one.
     pub pauses_per_minute: u32,
     pub pause_cause: Option<StallCause>,
     pub waiting_for_peer: bool,
     pub room_code_input: String,
+    pub custom_relay_input: String,
     pub copied: bool,
     /// Whether this side opened the room.
     pub hosting: bool,
@@ -417,10 +422,12 @@ pub fn draw_overlay(
                 ui.add_space(4.0);
             }
             match state.tab {
-                OverlayTab::Play => draw_play(state, lang, has_swf, now, &mut stops, ui, &mut actions),
+                OverlayTab::Play => {
+                    draw_play(state, config, has_swf, now, &mut stops, ui, &mut actions)
+                }
                 OverlayTab::Guide => draw_guide(state, lang, ui),
                 OverlayTab::Controls => draw_controls(state, config, ui, &mut actions),
-                OverlayTab::Settings => draw_settings(config, ui, &mut actions),
+                OverlayTab::Settings => draw_settings(state, config, ui, &mut actions),
             }
             // Arrow keys and gamepads move from the focused item, so there must always be one.
             if let Some(tab) = selected_tab {
@@ -582,13 +589,15 @@ fn identity(state: &OverlayState, lang: Language) -> String {
 
 fn draw_play(
     state: &mut OverlayState,
-    lang: Language,
+    config: &AppConfig,
     has_swf: bool,
     now: f64,
     stops: &mut HashMap<TourStop, Rect>,
     ui: &mut egui::Ui,
     actions: &mut Vec<OverlayAction>,
 ) {
+    let lang = config.language;
+    let direct_only = config.direct_only;
     let waited = state.phase_since.map_or(0.0, |(_, since)| now - since);
     match state.phase.clone() {
         OverlayPhase::Offline if !has_swf => {
@@ -670,6 +679,44 @@ fn draw_play(
                 "Giữ ứng dụng mở. Đóng bảng này thì phòng vẫn chờ, và bạn chơi một mình trong lúc đợi được.",
                 "Keep the app open. You can close this panel and play alone; the room stays open.",
             ));
+            if direct_only {
+                let (color, message) = if let Some(ip) = state.direct_summary.tailscale_ip {
+                    (
+                        GOOD,
+                        match lang {
+                            Language::Vietnamese => {
+                                format!("Đã thấy Tailscale ({ip}). Chế độ Chỉ nối thẳng sẵn sàng — không đi qua relay quốc tế.")
+                            }
+                            Language::English => {
+                                format!("Tailscale detected ({ip}). Direct-only mode is ready — internet relays are skipped.")
+                            }
+                        },
+                    )
+                } else if let Some(ip) = state.direct_summary.lan_ip {
+                    (
+                        WARN,
+                        match lang {
+                            Language::Vietnamese => {
+                                format!("Chưa thấy Tailscale (chỉ có LAN: {ip}). Chơi cùng Wi-Fi thì được; chơi xa hãy bật Tailscale rồi tạo phòng lại.")
+                            }
+                            Language::English => {
+                                format!("Tailscale not detected (LAN only: {ip}). Fine on the same Wi-Fi; for remote play, start Tailscale and reopen the room.")
+                            }
+                        },
+                    )
+                } else {
+                    (
+                        WARN,
+                        tr(
+                            lang,
+                            "Chưa phát hiện IP Tailscale hay LAN. Hãy kiểm tra mạng hoặc tắt Chỉ nối thẳng.",
+                            "No Tailscale or LAN IP detected yet. Check your network or turn off Direct-only mode.",
+                        )
+                        .to_owned(),
+                    )
+                };
+                note(ui, color, &message);
+            }
         }
         phase @ (OverlayPhase::Joining | OverlayPhase::Connecting) => {
             if state.hosting {
@@ -868,6 +915,7 @@ fn draw_guide(state: &mut OverlayState, lang: Language, ui: &mut egui::Ui) {
         for (page, vi, en) in [
             (GuidePage::FirstMatch, "Trận đầu tiên", "First match"),
             (GuidePage::HowItWorks, "Cách hoạt động", "How it works"),
+            (GuidePage::DirectTailscale, "Nối thẳng / Tailscale", "Direct / Tailscale"),
             (GuidePage::Trouble, "Gặp trục trặc", "Troubleshooting"),
         ] {
             if choice(ui, state.guide == page, tr(lang, vi, en)) {
@@ -912,6 +960,46 @@ fn draw_guide(state: &mut OverlayState, lang: Language, ui: &mut egui::Ui) {
             for (title, body) in how_it_works(lang) {
                 question(ui, title, body);
             }
+        }
+        GuidePage::DirectTailscale => {
+            let steps = match lang {
+                Language::Vietnamese => [
+                    "Cài Tailscale miễn phí trên cả 2 máy (Windows/Linux) và đăng nhập bằng tài khoản riêng.",
+                    "Một người mở login.tailscale.com/admin/machines → bấm \"...\" cạnh máy mình → Share → gửi link mời để bạn bè bấm Accept.",
+                    "Người tạo phòng vào Cài đặt → tích \"Chỉ nối thẳng — LAN / Tailscale\" → tạo phòng và gửi lời mời. Người vào chỉ cần dán lời mời (tự nhận diện nối thẳng).",
+                    "Vào trận bấm F2 xem hiện (Thẳng) và ping 10–30 ms. Nếu mạng rất ổn định, có thể tắt \"Tự chỉnh theo mạng\" và kéo trễ phím xuống 2 khung hình.",
+                ],
+                Language::English => [
+                    "Install free Tailscale on both computers (Windows/Linux) and sign in with your own accounts.",
+                    "One player opens login.tailscale.com/admin/machines → \"...\" next to their machine → Share → sends the link for the friend to click Accept.",
+                    "The host opens Settings → checks \"Direct only — LAN / Tailscale\" → creates a room and sends the invite. The guest just pastes it (direct mode is auto-detected).",
+                    "Press F2 in match to confirm (Direct) and 10–30 ms ping. On a rock-solid link you can disable auto delay and set input delay to 2 frames.",
+                ],
+            };
+            numbered(
+                ui,
+                tr(lang, "Đánh trực tiếp qua Tailscale (ping thấp nhất)", "Direct play over Tailscale (lowest ping)"),
+                &steps,
+            );
+            ui.add_space(6.0);
+            note(
+                ui,
+                ACCENT,
+                tr(
+                    lang,
+                    "Nếu 2 máy đang cùng Wi-Fi hoặc dây mạng LAN trong một nhà thì không cần cài Tailscale — chỉ cần bật \"Chỉ nối thẳng — LAN / Tailscale\".",
+                    "If both computers share the same Wi-Fi or home router, you do not need Tailscale — just enable \"Direct only — LAN / Tailscale\".",
+                ),
+            );
+            question(
+                ui,
+                tr(lang, "Khi nào dùng chế độ thường vs Chỉ nối thẳng?", "When to use normal mode vs Direct-only?"),
+                tr(
+                    lang,
+                    "Chế độ thường tự đục lỗ NAT qua mạng Internet (relay chỉ để mai mối). Chỉ bật \"Chỉ nối thẳng\" khi chơi cùng LAN hoặc đã nối Tailscale/ZeroTier.",
+                    "Normal mode automatically hole-punches over the Internet (relays only introduce peers). Turn on Direct-only when using LAN or Tailscale/ZeroTier.",
+                ),
+            );
         }
         GuidePage::Trouble => {
             for (title, body) in troubleshooting(lang) {
@@ -1173,7 +1261,12 @@ fn draw_controls(
     }
 }
 
-fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<OverlayAction>) {
+fn draw_settings(
+    state: &mut OverlayState,
+    config: &AppConfig,
+    ui: &mut egui::Ui,
+    actions: &mut Vec<OverlayAction>,
+) {
     let lang = config.language;
     egui::Grid::new("settings").num_columns(2).spacing(Vec2::new(24.0, 14.0)).show(ui, |ui| {
         ui.label(tr(lang, "Độ nét", "Sharpness"));
@@ -1211,6 +1304,50 @@ fn draw_settings(config: &AppConfig, ui: &mut egui::Ui, actions: &mut Vec<Overla
                 actions.push(OverlayAction::SetDelay { auto, frames });
             }
         });
+        ui.end_row();
+
+        ui.label(tr(lang, "Kết nối mạng", "Network mode"));
+        ui.vertical(|ui| {
+            let mut direct_only = config.direct_only;
+            if ui
+                .checkbox(
+                    &mut direct_only,
+                    tr(
+                        lang,
+                        "Chỉ nối thẳng — LAN / Tailscale",
+                        "Direct only — LAN / Tailscale",
+                    ),
+                )
+                .changed()
+            {
+                actions.push(OverlayAction::SetDirectOnly(direct_only));
+            }
+            hint(
+                ui,
+                tr(
+                    lang,
+                    "Bỏ qua máy trung chuyển quốc tế. Cần cùng mạng LAN, Tailscale/ZeroTier hoặc đã mở cổng.",
+                    "Skips foreign relays. Requires LAN, Tailscale/ZeroTier, or an open port.",
+                ),
+            );
+        });
+        ui.end_row();
+
+        ui.label(tr(lang, "Máy trung chuyển riêng", "Custom relay"));
+        let relay_field = egui::TextEdit::singleline(&mut state.custom_relay_input)
+            .event_filter(ARROWS_LEAVE)
+            .hint_text(tr(
+                lang,
+                "https://... (để trống = tự động)",
+                "https://... (empty = auto)",
+            ))
+            .desired_width(300.0)
+            .margin(Margin::symmetric(10, 6));
+        if ui.add_enabled(!config.direct_only, relay_field).changed() {
+            let trimmed = state.custom_relay_input.trim();
+            let value = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            actions.push(OverlayAction::SetCustomRelay(value));
+        }
         ui.end_row();
 
         ui.label(tr(lang, "Trạng thái mạng trong trận", "Connection status in match"));
@@ -1287,8 +1424,8 @@ impl Link {
         if state.telemetry.path_kind == PathKind::Relayed && self != Self::Good {
             return tr(
                 lang,
-                "Hai máy chưa nối thẳng được nên phải đi vòng. Nếu ai đang bật VPN hoặc WARP, hãy tắt rồi vào lại phòng.",
-                "The computers could not connect directly, so the data takes a detour. If either of you uses a VPN or WARP, turn it off and rejoin.",
+                "Hai máy chưa nối thẳng được nên phải đi vòng. Tắt VPN/WARP ở cả hai máy rồi vào lại, hoặc dùng Tailscale + Chỉ nối thẳng (xem Hướng dẫn → Nối thẳng / Tailscale).",
+                "The computers could not connect directly, so the data takes a detour. Turn off VPN/WARP on both sides and rejoin, or use Tailscale + Direct-only (see Guide → Direct / Tailscale).",
             );
         }
         if state.pauses_per_minute > 2 {
@@ -1359,9 +1496,14 @@ fn draw_hud(state: &OverlayState, lang: Language, ctx: &egui::Context) {
     let mut text = if link == Link::Measuring {
         link.title(lang).to_owned()
     } else {
+        let route = match state.telemetry.path_kind {
+            PathKind::Direct => tr(lang, "Thẳng", "Direct"),
+            PathKind::Relayed => tr(lang, "Trung chuyển", "Relay"),
+            PathKind::Unknown => "",
+        };
         match lang {
-            Language::Vietnamese => format!("Ping {ping} ms, phím trễ {delay_ms} ms"),
-            Language::English => format!("Ping {ping} ms, key delay {delay_ms} ms"),
+            Language::Vietnamese => format!("Ping {ping} ms ({route}), phím trễ {delay_ms} ms"),
+            Language::English => format!("Ping {ping} ms ({route}), key delay {delay_ms} ms"),
         }
     };
     if state.pauses_per_minute > 2 {

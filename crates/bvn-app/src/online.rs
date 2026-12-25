@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bvn_net::{
-    NetCommand, NetError, NetEvent, NetworkTelemetry, P2pClient, P2pHost, PathKind, PeerSession,
-    validate_ticket,
+    DirectAddrSummary, NetCommand, NetError, NetEvent, NetworkOptions, NetworkTelemetry, P2pClient,
+    P2pHost, PathKind, PeerSession, validate_ticket,
 };
 use bvn_protocol::{
     BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY, DelayTuner, LinkReport,
@@ -23,8 +23,10 @@ use crate::config::AppConfig;
 use crate::overlay::{Notice, OverlayAction, OverlayPhase, OverlayState};
 use crate::replay::MatchLog;
 
-/// How long the host samples the connection before fixing the input delay.
+/// How long the host samples a direct connection before fixing the input delay.
 const LINK_PROBE_MS: u64 = 1_500;
+/// Maximum time the host waits for a relayed connection to upgrade to direct before starting.
+const DIRECT_UPGRADE_WAIT_MS: u64 = 4_000;
 /// How long a peer may take to answer the handshake.
 const HANDSHAKE_TIMEOUT_MS: u64 = 15_000;
 /// Silence from a peer already in the game after which the room is closed.
@@ -47,7 +49,10 @@ struct LoadedSwf {
 }
 
 enum PendingEvent {
-    Bound { ticket: String },
+    Bound {
+        ticket: String,
+        summary: DirectAddrSummary,
+    },
     Connected(PeerSession),
     Failed(NetError),
 }
@@ -167,6 +172,11 @@ impl<R: GameRuntime> OnlineController<R> {
         if let Some(path) = swf_path {
             controller.load_swf(&path);
         }
+        controller.overlay.custom_relay_input = controller
+            .config
+            .custom_relay_url
+            .clone()
+            .unwrap_or_default();
         if !controller.config.tour_done {
             controller.overlay.tour = Some(0);
         }
@@ -217,6 +227,13 @@ impl<R: GameRuntime> OnlineController<R> {
         self.desync_dir = Some(dir.to_path_buf());
     }
 
+    fn network_options(&self) -> NetworkOptions {
+        NetworkOptions {
+            direct_only: self.config.direct_only,
+            custom_relay_url: self.config.custom_relay_url.clone(),
+        }
+    }
+
     fn save_config(&self) {
         if let Some(path) = &self.config_path
             && let Err(err) = self.config.save_to(path)
@@ -259,10 +276,14 @@ impl<R: GameRuntime> OnlineController<R> {
                 self.overlay.hosting = true;
                 self.overlay.phase = OverlayPhase::CreatingRoom;
                 let (tx, events) = bounded(4);
+                let options = self.network_options();
                 let task = self.tokio_rt.spawn(async move {
                     let result = async {
-                        let host = P2pHost::bind().await?;
-                        let _ = tx.send(PendingEvent::Bound { ticket: host.ticket() });
+                        let host = P2pHost::bind_with(options).await?;
+                        let _ = tx.send(PendingEvent::Bound {
+                            ticket: host.ticket(),
+                            summary: host.direct_summary().clone(),
+                        });
                         host.accept().await
                     };
                     let _ = tx.send(match result.await {
@@ -290,8 +311,9 @@ impl<R: GameRuntime> OnlineController<R> {
                 self.overlay.hosting = false;
                 self.overlay.phase = OverlayPhase::Joining;
                 let (tx, events) = bounded(2);
+                let options = self.network_options();
                 let task = self.tokio_rt.spawn(async move {
-                    let _ = tx.send(match P2pClient::connect(&code).await {
+                    let _ = tx.send(match P2pClient::connect_with(&code, options).await {
                         Ok(session) => PendingEvent::Connected(session),
                         Err(err) => PendingEvent::Failed(err),
                     });
@@ -326,6 +348,16 @@ impl<R: GameRuntime> OnlineController<R> {
             OverlayAction::SetDelay { auto, frames } => {
                 self.config.auto_delay = auto;
                 self.config.input_delay = frames;
+                self.config.clamp();
+                self.save_config();
+            }
+            OverlayAction::SetDirectOnly(enabled) => {
+                self.config.direct_only = enabled;
+                self.config.clamp();
+                self.save_config();
+            }
+            OverlayAction::SetCustomRelay(url) => {
+                self.config.custom_relay_url = url;
                 self.config.clamp();
                 self.save_config();
             }
@@ -385,7 +417,8 @@ impl<R: GameRuntime> OnlineController<R> {
             return;
         };
         match event {
-            PendingEvent::Bound { ticket } => {
+            PendingEvent::Bound { ticket, summary } => {
+                self.overlay.direct_summary = summary;
                 self.overlay.phase = OverlayPhase::WaitingForGuest { ticket };
             }
             PendingEvent::Failed(err) => {
@@ -460,7 +493,7 @@ impl<R: GameRuntime> OnlineController<R> {
             }
         } else if room.role == PlayerRole::HostP1
             && room.epoch == 0
-            && connected_ms >= LINK_PROBE_MS
+            && should_start_match(connected_ms, self.overlay.telemetry.path_kind)
         {
             self.start_as_host();
         }
@@ -725,6 +758,7 @@ impl<R: GameRuntime> OnlineController<R> {
         self.leave_room("left");
         self.overlay.phase = OverlayPhase::Offline;
         self.overlay.telemetry = Default::default();
+        self.overlay.direct_summary = Default::default();
         self.overlay.waiting_for_peer = false;
         if was_playing
             && let Some(swf) = &self.swf
@@ -751,6 +785,14 @@ pub fn find_room_code(text: &str) -> Option<String> {
 fn short_id(blake3: &[u8; 32]) -> String {
     let [a, b, c, d, ..] = blake3;
     format!("{a:02X}{b:02X}-{c:02X}{d:02X}")
+}
+
+fn should_start_match(connected_ms: u64, path_kind: PathKind) -> bool {
+    if path_kind == PathKind::Direct {
+        connected_ms >= LINK_PROBE_MS
+    } else {
+        connected_ms >= DIRECT_UPGRADE_WAIT_MS
+    }
 }
 
 fn match_delay(config: &AppConfig, telemetry: &NetworkTelemetry) -> u8 {
@@ -822,5 +864,16 @@ mod tests {
         assert!(find_room_code(&format!("{start}\n{end}")).is_some());
         assert_eq!(find_room_code("chào, tối nay chơi không?"), None);
         assert_eq!(find_room_code(""), None);
+    }
+
+    #[test]
+    fn host_waits_for_direct_upgrade_before_starting() {
+        assert!(!should_start_match(1_499, PathKind::Direct));
+        assert!(should_start_match(1_500, PathKind::Direct));
+        assert!(!should_start_match(1_500, PathKind::Relayed));
+        assert!(!should_start_match(3_999, PathKind::Relayed));
+        assert!(should_start_match(4_000, PathKind::Relayed));
+        assert!(!should_start_match(3_999, PathKind::Unknown));
+        assert!(should_start_match(4_000, PathKind::Unknown));
     }
 }

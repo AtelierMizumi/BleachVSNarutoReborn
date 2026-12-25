@@ -7,19 +7,29 @@
 Runs the original *Bleach vs Naruto 3.3* (`game.swf`) on your computer and adds online play between two friends. The game itself is not remade: fighters, moves, damage, maps and menus all come from your own copy of the game file.
 
 - **Same game, two computers.** Both computers run the game and exchange only key presses (*lockstep*). Nobody watches a video stream, so the picture is equally sharp for both players.
-- **No VPN or port forwarding.** Send a room code; [`iroh`](https://github.com/n0-computer/iroh) finds a direct route or falls back to an encrypted relay.
+- **No VPN or port forwarding — with optional Direct-only LAN / Tailscale mode.** Send a room code; [`iroh`](https://github.com/n0-computer/iroh) finds a direct route or falls back to an encrypted relay. For strict NAT/CGNAT or lowest latency, enable **Direct only — LAN / Tailscale** (or enter a custom `iroh-relay` URL) in `F1 → Settings`.
 - **Input delay that follows the connection**, up during jitter and back down when it is calm. Lower ping means more responsive controls.
 - **Checked while you play.** The two games compare their state every second. If they ever differ, the match stops and a replay is saved instead of letting you play two different fights.
 - Keyboard or gamepad, Vietnamese or English.
 
 ## Getting started
 
-1. Install the app: see [docs/INSTALL.md](docs/INSTALL.md).
+1. Install the latest release from [GitHub Releases](https://github.com/AtelierMizumi/BleachVSNarutoReborn/releases/latest) (or run a one-line installer):
+   - **Windows (PowerShell):**
+     ```powershell
+     irm https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.ps1 | iex
+     ```
+   - **Linux (Ubuntu / Arch / CachyOS):**
+     ```bash
+     curl -fsSL https://raw.githubusercontent.com/AtelierMizumi/BleachVSNarutoReborn/main/scripts/install.sh | bash
+     ```
+   Full installation options: [docs/INSTALL.md](docs/INSTALL.md).
 2. Start it and choose your own `game.swf` (version 3.3). The app does not include or download the game. **Both players need the same file.**
 3. Press **F1**. One player chooses **Create room** and sends the code; the other chooses **Paste code and join**.
 4. The match opens at character select. The host is P1, the guest is P2, and each uses their own usual keys.
 
 More detail, including what to do when something goes wrong: [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+For direct LAN or Tailscale setup (lowest ping, zero relay): [docs/TAILSCALE_SETUP.md](docs/TAILSCALE_SETUP.md).
 
 ## Default Controls
 

@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bvn_protocol::{ControlMessage, InputDatagram, WireError};
-use iroh::Endpoint;
 use iroh::dns::{BoxIter, DnsError, DnsResolver, FallbackMode, Resolver, TxtRecordData};
-use iroh::endpoint::{Connection, RecvStream, RelayMode, SendStream, presets};
+use iroh::endpoint::{
+    Connection, QuicTransportConfig, RecvStream, RelayMode, SendStream, presets,
+};
+use iroh::{Endpoint, RelayMap, RelayUrl};
 use iroh_tickets::{Ticket, endpoint::EndpointTicket};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -379,16 +381,71 @@ async fn nearby_relays() -> RelayMode {
     RelayMode::Custom(near.into_iter().collect())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NetworkOptions {
+    /// Skip internet relays and connect strictly over LAN, Tailscale/ZeroTier, or direct IP.
+    pub direct_only: bool,
+    /// Optional custom `iroh-relay` HTTPS URL used instead of public n0 relays when `direct_only` is false.
+    pub custom_relay_url: Option<String>,
+}
+
+fn low_latency_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .datagram_send_buffer_size(8 * 1024)
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        .keep_alive_interval(Duration::from_secs(2))
+        .initial_rtt(Duration::from_millis(40))
+        .build()
+}
+
+async fn resolve_relay_mode(options: &NetworkOptions) -> Result<RelayMode, NetError> {
+    if options.direct_only {
+        return Ok(RelayMode::Disabled);
+    }
+    if let Some(raw) = options.custom_relay_url.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let relay_url: RelayUrl = trimmed
+                .parse()
+                .map_err(|e| NetError::Bind(format!("invalid custom relay URL: {e}")))?;
+            return Ok(RelayMode::Custom(RelayMap::from(relay_url)));
+        }
+    }
+    Ok(nearby_relays().await)
+}
+
+/// How long to wait for local/Tailscale/UPnP addresses in direct-only mode.
+const LOCAL_ADDR_TIMEOUT: Duration = Duration::from_millis(500);
+
+async fn wait_for_local_addrs(endpoint: &Endpoint) -> iroh::EndpointAddr {
+    use iroh::Watcher as _;
+    let mut addresses = endpoint.watch_addr();
+    let found = tokio::time::timeout(LOCAL_ADDR_TIMEOUT, async {
+        loop {
+            let current = addresses.get();
+            if current.ip_addrs().next().is_some() {
+                return current;
+            }
+            if addresses.updated().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+    })
+    .await;
+    found.unwrap_or_else(|_| endpoint.addr())
+}
+
 /// How long to look for our public address through the far relays.
 const ADDRESS_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// The nearest relay may not answer the UDP question that reveals our public address, without
 /// which nobody can connect to us directly. The far ones are asked then, and removed again so that
-/// keys never travel through them. Returns the address to share.
+/// keys never travel through them. Discovered public addresses are pinned via `add_external_addr`
+/// so they survive the `RelayMapChange` triggered when removing the far relays.
 async fn discover_address(endpoint: &Endpoint) -> iroh::EndpointAddr {
     use iroh::Watcher as _;
     let near = endpoint.addr();
-    if near.ip_addrs().any(is_public) || near.relay_urls().next().is_none() {
+    if near.ip_addrs().any(is_public_v4) || near.relay_urls().next().is_none() {
         return near;
     }
     let mut far = iroh::defaults::prod::default_relay_map().relays::<Vec<_>>();
@@ -400,7 +457,7 @@ async fn discover_address(endpoint: &Endpoint) -> iroh::EndpointAddr {
     let found = tokio::time::timeout(ADDRESS_DISCOVERY_TIMEOUT, async {
         loop {
             let current = addresses.get();
-            if current.ip_addrs().any(is_public) {
+            if current.ip_addrs().any(is_public_v4) {
                 return current;
             }
             if addresses.updated().await.is_err() {
@@ -414,17 +471,29 @@ async fn discover_address(endpoint: &Endpoint) -> iroh::EndpointAddr {
     }
     let mut shared = near;
     if let Ok(found) = found {
-        shared.addrs.extend(found.ip_addrs().map(|ip| iroh::TransportAddr::Ip(*ip)));
+        for ip in found.ip_addrs() {
+            if is_public(ip) {
+                endpoint.add_external_addr(*ip).await;
+            }
+            shared.addrs.insert(iroh::TransportAddr::Ip(*ip));
+        }
     }
     shared
 }
 
-fn is_public(address: &std::net::SocketAddr) -> bool {
+fn is_public_v4(address: &std::net::SocketAddr) -> bool {
     match address.ip() {
         IpAddr::V4(ip) => {
             let shared = ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]);
             !(ip.is_private() || ip.is_loopback() || ip.is_link_local() || shared)
         }
+        IpAddr::V6(_) => false,
+    }
+}
+
+fn is_public(address: &std::net::SocketAddr) -> bool {
+    match address.ip() {
+        IpAddr::V4(_) => is_public_v4(address),
         IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
     }
 }
@@ -436,53 +505,145 @@ fn within_slack<T>(measured: Vec<(T, Duration)>) -> Vec<T> {
     measured.into_iter().filter(|(_, took)| *took <= best + RELAY_SLACK).map(|(item, _)| item).collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirectAddrSummary {
+    /// Tailscale IPv4 (`100.64.0.0/10`) or Tailscale IPv6 (`fd7a:115c:a1e0::/48`).
+    pub tailscale_ip: Option<IpAddr>,
+    /// Preferred local LAN IPv4 (prefers `192.168.0.0/16` and `10.0.0.0/8` over Docker `172.16.0.0/12`).
+    pub lan_ip: Option<IpAddr>,
+    /// Public IPv4 discovered via QAD or portmapper, when available.
+    pub public_v4: Option<IpAddr>,
+}
+
+fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && (64..128).contains(&v4.octets()[1]),
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            segs[0] == 0xfd7a && segs[1] == 0x115c && segs[2] == 0xa1e0
+        }
+    }
+}
+
+/// Summarizes candidate IP addresses into Tailscale, preferred LAN, and public IPv4 slots.
+pub fn summarize_direct_addrs<'a>(
+    addrs: impl IntoIterator<Item = &'a std::net::SocketAddr>,
+) -> DirectAddrSummary {
+    let mut summary = DirectAddrSummary::default();
+    let mut tailscale_v6: Option<IpAddr> = None;
+    let mut fallback_lan_v4: Option<IpAddr> = None;
+
+    for addr in addrs {
+        let ip = addr.ip();
+        if is_tailscale_ip(ip) {
+            match ip {
+                IpAddr::V4(_) if summary.tailscale_ip.is_none() => {
+                    summary.tailscale_ip = Some(ip);
+                }
+                IpAddr::V6(_) if tailscale_v6.is_none() => {
+                    tailscale_v6 = Some(ip);
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if is_public_v4(addr) {
+            summary.public_v4.get_or_insert(ip);
+            continue;
+        }
+        if let IpAddr::V4(v4) = ip
+            && !v4.is_loopback()
+            && !v4.is_link_local()
+            && v4.is_private()
+        {
+            let octets = v4.octets();
+            if octets[0] == 10 || (octets[0] == 192 && octets[1] == 168) {
+                summary.lan_ip.get_or_insert(ip);
+            } else {
+                fallback_lan_v4.get_or_insert(ip);
+            }
+        }
+    }
+
+    summary.tailscale_ip = summary.tailscale_ip.or(tailscale_v6);
+    summary.lan_ip = summary.lan_ip.or(fallback_lan_v4);
+    summary
+}
+
 /// Host listener bound to an `iroh` endpoint with automatic hole punching and
 /// public relay fallback.
 pub struct P2pHost {
     endpoint: EndpointGuard,
     ticket: String,
+    direct_summary: DirectAddrSummary,
     rt_handle: tokio::runtime::Handle,
 }
 
 impl P2pHost {
     pub async fn bind() -> Result<Self, NetError> {
+        Self::bind_with(NetworkOptions::default()).await
+    }
+
+    pub async fn bind_with(options: NetworkOptions) -> Result<Self, NetError> {
         let rt_handle = tokio::runtime::Handle::current();
-        let endpoint = Endpoint::builder(presets::N0)
-            .relay_mode(nearby_relays().await)
-            .dns_resolver(build_dns_resolver())
-            .alpns(vec![BVN_ALPN.to_vec()])
-            .bind()
-            .await
-            .map_err(|e| NetError::Bind(e.to_string()))?;
-        let guard = EndpointGuard::new(Arc::new(endpoint), rt_handle.clone());
-        let ep_ref = guard.get().expect("guard just initialized");
+        let (endpoint, addr) = if options.direct_only {
+            let endpoint = Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .transport_config(low_latency_transport_config())
+                .alpns(vec![BVN_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?;
+            let endpoint = Arc::new(endpoint);
+            let addr = wait_for_local_addrs(&endpoint).await;
+            (endpoint, addr)
+        } else {
+            let relay_mode = resolve_relay_mode(&options).await?;
+            let endpoint = Endpoint::builder(presets::N0)
+                .relay_mode(relay_mode)
+                .dns_resolver(build_dns_resolver())
+                .transport_config(low_latency_transport_config())
+                .alpns(vec![BVN_ALPN.to_vec()])
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?;
+            let endpoint = Arc::new(endpoint);
+            if tokio::time::timeout(ONLINE_TIMEOUT, endpoint.online())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    timeout_secs = ONLINE_TIMEOUT.as_secs(),
+                    "P2P host relay wait timed out; continuing with available direct addresses"
+                );
+            }
+            let addr = discover_address(&endpoint).await;
+            (endpoint, addr)
+        };
+        let guard = EndpointGuard::new(endpoint, rt_handle.clone());
 
-        if tokio::time::timeout(ONLINE_TIMEOUT, ep_ref.online())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                timeout_secs = ONLINE_TIMEOUT.as_secs(),
-                "P2P host relay wait timed out; continuing with available direct addresses"
-            );
-        }
-
-        let addr = discover_address(ep_ref).await;
         let relays: Vec<String> = addr.relay_urls().map(|u| u.to_string()).collect();
         let direct_addrs: Vec<String> = addr.ip_addrs().map(|a| a.to_string()).collect();
         tracing::info!(
             endpoint_id = %addr.id,
+            direct_only = options.direct_only,
             ?relays,
             ?direct_addrs,
             "P2P host endpoint ready"
         );
 
+        let direct_summary = summarize_direct_addrs(addr.ip_addrs());
         let ticket = EndpointTicket::new(addr).encode_string();
         Ok(Self {
             endpoint: guard,
             ticket,
+            direct_summary,
             rt_handle,
         })
+    }
+
+    pub fn direct_summary(&self) -> &DirectAddrSummary {
+        &self.direct_summary
     }
 
     pub fn ticket(&self) -> String {
@@ -554,43 +715,77 @@ pub struct P2pClient;
 
 impl P2pClient {
     pub async fn connect(ticket_str: &str) -> Result<PeerSession, NetError> {
+        Self::connect_with(ticket_str, NetworkOptions::default()).await
+    }
+
+    pub async fn connect_with(
+        ticket_str: &str,
+        options: NetworkOptions,
+    ) -> Result<PeerSession, NetError> {
         let cleaned = sanitize_ticket(ticket_str);
         if cleaned.is_empty() {
             return Err(NetError::InvalidTicket("empty room ticket".into()));
         }
         let ticket = EndpointTicket::decode_string(&cleaned)
             .map_err(|e| NetError::InvalidTicket(e.to_string()))?;
-        let peer_addr = ticket.endpoint_addr().clone();
+        let mut peer_addr = ticket.endpoint_addr().clone();
+        let ticket_has_relay = peer_addr.relay_urls().next().is_some();
+        let use_direct_only = options.direct_only || !ticket_has_relay;
+        if use_direct_only {
+            peer_addr
+                .addrs
+                .retain(|a| !matches!(a, iroh::TransportAddr::Relay(_)));
+            if peer_addr.ip_addrs().next().is_none() {
+                return Err(NetError::Connect(
+                    "room ticket contains no direct IP address for direct-only mode".into(),
+                ));
+            }
+        }
         let peer_relays: Vec<String> = peer_addr.relay_urls().map(|u| u.to_string()).collect();
         let peer_ips: Vec<String> = peer_addr.ip_addrs().map(|a| a.to_string()).collect();
         tracing::info!(
             peer_id = %peer_addr.id,
+            direct_only = use_direct_only,
             relays = ?peer_relays,
             direct_addrs = ?peer_ips,
             "connecting to P2P host"
         );
 
         let rt_handle = tokio::runtime::Handle::current();
-        let endpoint = Endpoint::builder(presets::N0)
-            .relay_mode(nearby_relays().await)
-            .dns_resolver(build_dns_resolver())
-            .bind()
-            .await
-            .map_err(|e| NetError::Bind(e.to_string()))?;
+        let endpoint = if use_direct_only {
+            Endpoint::builder(presets::Minimal)
+                .relay_mode(RelayMode::Disabled)
+                .transport_config(low_latency_transport_config())
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?
+        } else {
+            let relay_mode = resolve_relay_mode(&options).await?;
+            Endpoint::builder(presets::N0)
+                .relay_mode(relay_mode)
+                .dns_resolver(build_dns_resolver())
+                .transport_config(low_latency_transport_config())
+                .bind()
+                .await
+                .map_err(|e| NetError::Bind(e.to_string()))?
+        };
         let mut guard = EndpointGuard::new(Arc::new(endpoint), rt_handle.clone());
         let ep_ref = guard.get().expect("guard just initialized");
 
-        if tokio::time::timeout(ONLINE_TIMEOUT, ep_ref.online())
-            .await
-            .is_err()
-        {
-            tracing::warn!(
-                timeout_secs = ONLINE_TIMEOUT.as_secs(),
-                "P2P guest relay wait timed out; attempting direct connection"
-            );
+        if use_direct_only {
+            wait_for_local_addrs(ep_ref).await;
+        } else {
+            if tokio::time::timeout(ONLINE_TIMEOUT, ep_ref.online())
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    timeout_secs = ONLINE_TIMEOUT.as_secs(),
+                    "P2P guest relay wait timed out; attempting direct connection"
+                );
+            }
+            discover_address(ep_ref).await;
         }
-
-        discover_address(ep_ref).await;
         let conn = tokio::time::timeout(CONNECT_TIMEOUT, ep_ref.connect(peer_addr, BVN_ALPN))
             .await
             .map_err(|_| {
@@ -663,9 +858,9 @@ fn spawn_session(
     ctrl_send: SendStream,
     ctrl_recv: RecvStream,
 ) -> PeerSession {
-    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(512);
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<NetCommand>(128);
     let (reliable_tx, reliable_event_rx) = mpsc::unbounded_channel::<NetEvent>();
-    let (unreliable_tx, unreliable_event_rx) = mpsc::channel::<NetEvent>(256);
+    let (unreliable_tx, unreliable_event_rx) = mpsc::channel::<NetEvent>(128);
 
     let peer_ticket =
         EndpointTicket::new(iroh::EndpointAddr::new(conn.remote_id())).encode_string();
@@ -806,6 +1001,7 @@ fn spawn_session(
         rt_handle
             .spawn(async move {
                 let mut interval = tokio::time::interval(Duration::from_millis(500));
+                let mut prev_path = PathKind::Unknown;
                 let mut prev_rtt_ms: Option<u32> = None;
                 let mut ewma_jitter: f32 = 0.0;
                 let mut prev_sent: u64 = 0;
@@ -835,6 +1031,15 @@ fn spawn_session(
                         };
                         let stats = selected.stats();
                         let rtt_ms = selected.rtt().as_millis() as u32;
+                        if path_kind != prev_path {
+                            tracing::info!(
+                                ?path_kind,
+                                rtt_ms,
+                                remote = %selected.remote_addr(),
+                                "active P2P path changed"
+                            );
+                            prev_path = path_kind;
+                        }
                         ewma_jitter = update_jitter_ewma(ewma_jitter, prev_rtt_ms, rtt_ms);
                         prev_rtt_ms = Some(rtt_ms);
 
@@ -892,9 +1097,10 @@ fn spawn_session(
 }
 
 fn send_datagram_or_uni(conn: &Connection, tagged_payload: Vec<u8>, fallback_stream_kind: u8) {
-    if conn.max_datagram_size().is_some()
-        && conn.send_datagram(tagged_payload.clone().into()).is_ok()
-    {
+    if conn.max_datagram_size().is_some() {
+        // Avoid falling back to reliable uni streams when datagrams are supported:
+        // a dropped tick is recovered by the next tick's redundant 17-frame history.
+        let _ = conn.send_datagram(tagged_payload.into());
         return;
     }
     let conn_fb = conn.clone();
@@ -962,5 +1168,83 @@ mod tests {
         let relays = vec![("us", ms(200)), ("asia", ms(40)), ("eu", ms(210)), ("near", ms(75))];
         assert_eq!(within_slack(relays), ["asia", "near"]);
         assert!(within_slack::<()>(vec![]).is_empty());
+    }
+
+    #[test]
+    fn public_v4_ignores_ipv6_cgnat_and_private_addrs() {
+        let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let v6_global = sa("[2001:ee0:4b45:3200::1]:5000");
+        assert!(is_public(&v6_global));
+        assert!(!is_public_v4(&v6_global));
+
+        let tailscale = sa("100.64.1.2:5000");
+        assert!(!is_public(&tailscale));
+        assert!(!is_public_v4(&tailscale));
+
+        let lan = sa("192.168.1.14:5000");
+        assert!(!is_public(&lan));
+        assert!(!is_public_v4(&lan));
+
+        let public_v4 = sa("1.1.1.1:5000");
+        assert!(is_public(&public_v4));
+        assert!(is_public_v4(&public_v4));
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_mode_validates_custom_url() {
+        let bad = NetworkOptions {
+            direct_only: false,
+            custom_relay_url: Some("not a url".into()),
+        };
+        assert!(matches!(resolve_relay_mode(&bad).await, Err(NetError::Bind(_))));
+
+        let good = NetworkOptions {
+            direct_only: false,
+            custom_relay_url: Some("https://relay.example.com".into()),
+        };
+        assert!(matches!(
+            resolve_relay_mode(&good).await,
+            Ok(RelayMode::Custom(_))
+        ));
+
+        let direct = NetworkOptions {
+            direct_only: true,
+            custom_relay_url: Some("not a url".into()),
+        };
+        assert!(matches!(
+            resolve_relay_mode(&direct).await,
+            Ok(RelayMode::Disabled)
+        ));
+    }
+
+    #[test]
+    fn summarize_direct_addrs_prefers_tailscale_v4_and_real_lan_over_docker() {
+        let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let addrs = [
+            sa("172.20.0.1:5000"),
+            sa("192.168.1.14:5000"),
+            sa("[fd7a:115c:a1e0::1]:5000"),
+            sa("100.88.1.2:5000"),
+            sa("1.1.1.1:5000"),
+        ];
+        let summary = summarize_direct_addrs(addrs.iter());
+        assert_eq!(summary.tailscale_ip, Some("100.88.1.2".parse().unwrap()));
+        assert_eq!(summary.lan_ip, Some("192.168.1.14".parse().unwrap()));
+        assert_eq!(summary.public_v4, Some("1.1.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn summarize_direct_addrs_falls_back_to_tailscale_v6_and_172_lan() {
+        let sa = |s: &str| s.parse::<std::net::SocketAddr>().unwrap();
+        let addrs = [sa("[fd7a:115c:a1e0::abcd]:5000"), sa("172.18.0.1:5000")];
+        let summary = summarize_direct_addrs(addrs.iter());
+        assert_eq!(
+            summary.tailscale_ip,
+            Some("fd7a:115c:a1e0::abcd".parse().unwrap())
+        );
+        assert_eq!(summary.lan_ip, Some("172.18.0.1".parse().unwrap()));
+        assert_eq!(summary.public_v4, None);
+
+        assert_eq!(summarize_direct_addrs(&[]), DirectAddrSummary::default());
     }
 }
