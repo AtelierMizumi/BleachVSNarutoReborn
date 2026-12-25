@@ -195,7 +195,7 @@ impl AudioBackend for SyncAudioBackend {
         match inst.passes {
             None => Some(elapsed),
             Some((pass_ms, loops)) => {
-                (elapsed < pass_ms * f64::from(loops)).then(|| inst.begin_ms + elapsed % pass_ms)
+                (elapsed < pass_ms * f64::from(loops)).then_some(inst.begin_ms + elapsed % pass_ms)
             }
         }
     }
