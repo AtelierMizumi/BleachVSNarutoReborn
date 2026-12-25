@@ -90,3 +90,22 @@ fn release_all_on_focus_loss() {
 
     assert!(remapper.release_all().is_empty());
 }
+
+#[test]
+fn key_labels_and_duplicate_conflict_detection() {
+    use bvn_runtime::input::KeyAction;
+
+    assert_eq!(LogicalKey::W.label(), "W");
+    assert_eq!(LogicalKey::Numpad1.label(), "Num 1");
+    assert_eq!(LogicalKey::Up.label(), "↑");
+    assert_eq!(LogicalKey::Enter.label(), "Enter");
+    assert_eq!(KeyAction::Attack.label(), "Attack (J)");
+
+    let clean = KeyBindingSet::default_p1();
+    assert!(clean.duplicate_keys().is_empty());
+
+    let mut dup = KeyBindingSet::default_p1();
+    dup.jump = dup.attack;
+    let conflicts = dup.duplicate_keys();
+    assert_eq!(conflicts, vec![LogicalKey::J]);
+}

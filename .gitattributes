@@ -1,0 +1,4 @@
+# Patches are matched byte for byte against Ruffle sources, also on Windows.
+patches/** -text
+*.sh text eol=lf
+tests/scripts/** text eol=lf

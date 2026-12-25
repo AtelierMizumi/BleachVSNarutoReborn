@@ -23,7 +23,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Oldest runner on purpose: the binary then needs only glibc 2.35.
+          - os: ubuntu-22.04
             target: linux-x86_64
           - os: windows-latest
             target: windows-x86_64
@@ -45,7 +46,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libssl-dev pkg-config
+          sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev libvulkan-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libssl-dev libudev-dev pkg-config
 
       - name: Set up JDK 17 (for Ruffle playerglobals build)
         uses: actions/setup-java@v4
@@ -55,6 +56,10 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch and patch Ruffle
+        shell: bash
+        run: bash scripts/setup-ruffle.sh
 
       - uses: Swatinem/rust-cache@v2
 
@@ -67,11 +72,10 @@ jobs:
         run: |
           TAG="${{ steps.tag.outputs.name }}"
           PKG="bvn-reborn-${TAG}-linux-x86_64"
-          mkdir -p "dist/${PKG}/scripts"
+          mkdir -p "dist/${PKG}"
           cp target/release/bvn-reborn "dist/${PKG}/"
           cp README.md LICENSE "dist/${PKG}/"
-          cp scripts/fetch-swf.sh "dist/${PKG}/scripts/"
-          chmod +x "dist/${PKG}/bvn-reborn" "dist/${PKG}/scripts/fetch-swf.sh"
+          chmod +x "dist/${PKG}/bvn-reborn"
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
           (cd dist && sha256sum "${PKG}.tar.gz" > "SHA256SUMS-linux-x86_64.txt")
 
@@ -81,10 +85,9 @@ jobs:
         run: |
           $Tag = "${{ steps.tag.outputs.name }}"
           $Pkg = "bvn-reborn-$Tag-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path "dist/$Pkg/scripts" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist/$Pkg" | Out-Null
           Copy-Item "target/release/bvn-reborn.exe" "dist/$Pkg/"
           Copy-Item "README.md", "LICENSE" "dist/$Pkg/"
-          Copy-Item "scripts/fetch-swf.ps1" "dist/$Pkg/scripts/"
           Compress-Archive -Path "dist/$Pkg" -DestinationPath "dist/$Pkg.zip" -Force
           $Hash = (Get-FileHash "dist/$Pkg.zip" -Algorithm SHA256).Hash.ToLower()
           "$Hash  $Pkg.zip" | Out-File -FilePath "dist/SHA256SUMS-windows-x86_64.txt" -Encoding ascii
@@ -125,7 +128,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.tag.outputs.name }}"
+          # A tag with a suffix (v0.2.0-beta.1) is a test build and must not become "latest".
+          flags=()
+          [[ "${TAG}" == *-* ]] && flags=(--prerelease)
           if ! gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release create "${TAG}" --title "${TAG} — Bleach vs Naruto 3.3 Reborn" --generate-notes
+            gh release create "${TAG}" --title "${TAG} — Bleach vs Naruto 3.3 Reborn" --generate-notes "${flags[@]}"
           fi
+          # The attached installer installs this release by default.
+          sed "s/^VERSION=\"latest\"$/VERSION=\"${TAG}\"/" scripts/install.sh > artifacts/install.sh
+          grep -q "^VERSION=\"${TAG}\"$" artifacts/install.sh
           gh release upload "${TAG}" artifacts/* --clobber

@@ -1,7 +1,4 @@
-use bvn_protocol::{
-    AudioChunkPacket, BvnInputMask, ControlMessage, GuestInputDatagram, InputDatagram,
-    VideoFramePacket, WireError,
-};
+use bvn_protocol::{BvnInputMask, ControlMessage, InputDatagram, WireError};
 
 #[test]
 fn input_mask_bitflags_set_clear_and_truncate() {
@@ -49,16 +46,11 @@ fn control_message_postcard_roundtrip() {
             protocol_version: 1,
             swf_blake3: None,
         },
-        ControlMessage::SwfOffer {
-            size: 69_431_196,
-            blake3: [0x11; 32],
-        },
-        ControlMessage::SwfRequest,
-        ControlMessage::SwfAccept,
         ControlMessage::SessionStart {
             epoch: 2,
             rng_seed: 0xDEAD_BEEF_CAFE_BABE,
             input_delay: 3,
+            auto_delay: true,
             tick_rate_hz: 60,
         },
         ControlMessage::SyncChecksum {
@@ -67,14 +59,6 @@ fn control_message_postcard_roundtrip() {
             digest: 0x0123_4567_89AB_CDEF,
         },
         ControlMessage::ResyncRequest,
-        ControlMessage::StreamHello {
-            protocol_version: 1,
-            width: 800,
-            height: 600,
-            fps: 30,
-            jpeg_quality: 82,
-        },
-        ControlMessage::StreamReady,
         ControlMessage::Disconnect {
             reason: "opponent left".to_string(),
         },
@@ -92,7 +76,8 @@ fn input_datagram_roundtrip_and_corrupt_bytes() {
     let pkt = InputDatagram {
         epoch: 1,
         latest_frame: 42,
-        history: [1, 2, 4, 8],
+        history: history_of(&[1, 2, 4, 8]),
+        report: Default::default(),
     };
 
     let encoded = pkt.encode().expect("encode datagram");
@@ -103,30 +88,9 @@ fn input_datagram_roundtrip_and_corrupt_bytes() {
     assert!(matches!(err, WireError::Decode(_)));
 }
 
-#[test]
-fn host_stream_packets_roundtrip() {
-    let guest_in = GuestInputDatagram {
-        seq: 123,
-        mask: BvnInputMask::ATTACK.bits() | BvnInputMask::RIGHT.bits(),
-    };
-    let dec_in = GuestInputDatagram::decode(&guest_in.encode().unwrap()).unwrap();
-    assert_eq!(dec_in, guest_in);
-
-    let video = VideoFramePacket {
-        seq: 45,
-        width: 800,
-        height: 600,
-        jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
-    };
-    let dec_vid = VideoFramePacket::decode(&video.encode().unwrap()).unwrap();
-    assert_eq!(dec_vid, video);
-
-    let audio = AudioChunkPacket {
-        seq: 77,
-        sample_rate: 48_000,
-        channels: 2,
-        pcm_i16_le: vec![0, 1, 2, 3, 4, 5, 6, 7],
-    };
-    let dec_aud = AudioChunkPacket::decode(&audio.encode().unwrap()).unwrap();
-    assert_eq!(dec_aud, audio);
+/// Pads the given newest-first masks to a full datagram history.
+fn history_of(masks: &[u16]) -> [u16; bvn_protocol::INPUT_HISTORY_LEN] {
+    let mut out = [0; bvn_protocol::INPUT_HISTORY_LEN];
+    out[..masks.len()].copy_from_slice(masks);
+    out
 }

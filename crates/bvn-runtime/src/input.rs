@@ -67,6 +67,72 @@ pub enum LogicalKey {
     ControlLeft,
 }
 
+impl LogicalKey {
+    /// Human-readable key cap label for UI overlays and guides.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
+            Self::E => "E",
+            Self::F => "F",
+            Self::G => "G",
+            Self::H => "H",
+            Self::I => "I",
+            Self::J => "J",
+            Self::K => "K",
+            Self::L => "L",
+            Self::M => "M",
+            Self::N => "N",
+            Self::O => "O",
+            Self::P => "P",
+            Self::Q => "Q",
+            Self::R => "R",
+            Self::S => "S",
+            Self::T => "T",
+            Self::U => "U",
+            Self::V => "V",
+            Self::W => "W",
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+            Self::Digit0 => "0",
+            Self::Digit1 => "1",
+            Self::Digit2 => "2",
+            Self::Digit3 => "3",
+            Self::Digit4 => "4",
+            Self::Digit5 => "5",
+            Self::Digit6 => "6",
+            Self::Digit7 => "7",
+            Self::Digit8 => "8",
+            Self::Digit9 => "9",
+            Self::Numpad0 => "Num 0",
+            Self::Numpad1 => "Num 1",
+            Self::Numpad2 => "Num 2",
+            Self::Numpad3 => "Num 3",
+            Self::Numpad4 => "Num 4",
+            Self::Numpad5 => "Num 5",
+            Self::Numpad6 => "Num 6",
+            Self::Numpad7 => "Num 7",
+            Self::Numpad8 => "Num 8",
+            Self::Numpad9 => "Num 9",
+            Self::Up => "↑",
+            Self::Down => "↓",
+            Self::Left => "←",
+            Self::Right => "→",
+            Self::Enter => "Enter",
+            Self::Space => "Space",
+            Self::Escape => "Esc",
+            Self::Backspace => "Backspace",
+            Self::Tab => "Tab",
+            Self::ShiftLeft => "L-Shift",
+            Self::ShiftRight => "R-Shift",
+            Self::ControlLeft => "Ctrl",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
     Up,
@@ -113,6 +179,24 @@ impl KeyAction {
             Self::Assist => BvnInputMask::ASSIST,
             Self::Start => BvnInputMask::START,
             Self::Back => BvnInputMask::BACK,
+        }
+    }
+
+    /// Concise UI label showing what the button does in BVN 3.3.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Up => "Move Up",
+            Self::Down => "Move Down",
+            Self::Left => "Move Left",
+            Self::Right => "Move Right",
+            Self::Attack => "Attack (J)",
+            Self::Jump => "Jump (K)",
+            Self::Dash => "Dash (L)",
+            Self::Skill => "Skill (U)",
+            Self::Ultimate => "Ultimate (I)",
+            Self::Assist => "Assist (O)",
+            Self::Start => "Start",
+            Self::Back => "Back",
         }
     }
 }
@@ -203,6 +287,19 @@ impl KeyBindingSet {
             KeyAction::Start => self.start = key,
             KeyAction::Back => self.back = key,
         }
+    }
+
+    /// Returns any `LogicalKey` assigned to more than one action (preserving order of first duplicate).
+    pub fn duplicate_keys(&self) -> Vec<LogicalKey> {
+        let mut seen = HashSet::new();
+        let mut dups = Vec::new();
+        for action in KeyAction::ALL {
+            let key = self.key_for(action);
+            if !seen.insert(key) && !dups.contains(&key) {
+                dups.push(key);
+            }
+        }
+        dups
     }
 }
 

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "2"
+exclude = ["third_party"]
 members = [
     "crates/bvn-protocol",
     "crates/bvn-net",
@@ -10,7 +11,7 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.100"
-version = "0.1.1"
+version = "0.2.0"
 license = "MIT"
 
 [workspace.dependencies]
@@ -31,20 +32,25 @@ winit = "0.30.13"
 egui = { version = "0.38.0", features = ["default_fonts"] }
 egui-wgpu = "0.38.0"
 egui-winit = "0.38.0"
+gilrs = "0.11.2"
 cpal = "0.16.0"
-jpeg-encoder = "0.7.1"
-zune-jpeg = "0.5.17"
 clap = { version = "4", features = ["derive"] }
+slotmap = "1.1.1"
 dirs = "6.0"
 rfd = "0.15"
 toml = "1.0"
 tempfile = "3"
-reqwest = { version = "0.13.5", default-features = false, features = ["native-tls"] }
-ruffle_core = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d" }
-ruffle_render = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d" }
-ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d" }
-ruffle_frontend_utils = { git = "https://github.com/ruffle-rs/ruffle.git", rev = "1ca47167315deb09c2305a52a74268f427124b2d", features = ["cpal", "fs", "navigator"] }
+ruffle_core = { path = "third_party/ruffle/core" }
+ruffle_render = { path = "third_party/ruffle/render" }
+ruffle_render_wgpu = { path = "third_party/ruffle/render/wgpu" }
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# Release speed without the slow link step, for tests that run the real game.
+[profile.fast]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true

@@ -1,9 +1,10 @@
+//! Checks against the player's own `assets/game.swf`; `BVN_SKIP_SWF_TEST=1` skips them.
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use bvn_protocol::BvnInputMask;
 use bvn_runtime::ruffle_backend::RuffleRuntime;
-use bvn_runtime::stream_codec::{decode_jpeg_rgba, encode_rgba_jpeg};
 use bvn_runtime::{GameRuntime, RenderQuality, RuntimeMode};
 
 #[test]
@@ -16,7 +17,7 @@ fn game_swf_boots_and_animates_actively() {
     let swf_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../assets/game.swf");
     let swf_bytes = std::fs::read(&swf_path).unwrap_or_else(|e| {
         panic!(
-            "missing {} ({e}); run `bash scripts/fetch-swf.sh` first",
+            "missing {} ({e}); put your own copy there, or set BVN_SKIP_SWF_TEST=1",
             swf_path.display()
         )
     });
@@ -52,30 +53,6 @@ fn game_swf_boots_and_animates_actively() {
         "SWF appears frozen on a single frame ({} distinct raw frames)",
         distinct_raw_frames.len()
     );
-}
-
-#[test]
-fn jpeg_rgba_roundtrip_800x600() {
-    let w = 800u16;
-    let h = 600u16;
-    let mut rgba = vec![0u8; w as usize * h as usize * 4];
-    for y in 0..h as usize {
-        for x in 0..w as usize {
-            let idx = (y * w as usize + x) * 4;
-            rgba[idx] = (x % 256) as u8;
-            rgba[idx + 1] = (y % 256) as u8;
-            rgba[idx + 2] = 128;
-            rgba[idx + 3] = 255;
-        }
-    }
-
-    let jpeg = encode_rgba_jpeg(&rgba, w, h, 82).expect("encode jpeg");
-    assert!(!jpeg.is_empty());
-    assert!(jpeg.len() < 200_000, "unexpected large jpeg size: {}", jpeg.len());
-
-    let (decoded, dw, dh) = decode_jpeg_rgba(&jpeg).expect("decode jpeg");
-    assert_eq!((dw, dh), (w, h));
-    assert_eq!(decoded.len(), rgba.len());
 }
 
 #[test]

@@ -1,9 +1,11 @@
+pub mod delay;
 pub mod lockstep;
 pub mod wire;
 
-pub use lockstep::{LockstepError, LockstepSession, PlayerRole, StepDecision, SyncStatus};
+pub use delay::DelayTuner;
+pub use lockstep::{LockstepError, LockstepSession, PlayerRole, StepDecision, SyncStatus, recommended_delay};
 pub use wire::{
-    AudioChunkPacket, BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY,
-    GuestInputDatagram, INPUT_HISTORY_LEN, InputDatagram, MAX_INPUT_DELAY, MIN_INPUT_DELAY,
-    PROTOCOL_VERSION, STALL_TIMEOUT_MS, SWF_CHUNK_SIZE, TICK_RATE_HZ, VideoFramePacket, WireError,
+    BvnInputMask, CHECKSUM_INTERVAL_FRAMES, ControlMessage, DEFAULT_INPUT_DELAY, INPUT_HISTORY_LEN,
+    InputDatagram, LinkReport, MAX_INPUT_DELAY, MIN_INPUT_DELAY, PROTOCOL_VERSION, STALL_TIMEOUT_MS, TICK_RATE_HZ,
+    WireError,
 };

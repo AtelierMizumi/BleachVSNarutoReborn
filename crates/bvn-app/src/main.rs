@@ -1,17 +1,18 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use bvn_app::app::{InputState, OnlineController};
 use bvn_app::assets::{discover_swf, offline_storage_dir};
 use bvn_app::config::AppConfig;
-use bvn_app::overlay::{OverlayAction, draw_overlay};
+use bvn_app::gamepad::Gamepads;
+use bvn_app::input::{InputState, MenuEvent, MenuNavigator};
+use bvn_app::online::OnlineController;
+use bvn_app::overlay::{OverlayAction, draw_overlay, install_style};
 use bvn_protocol::BvnInputMask;
-use bvn_runtime::{AudioTap, GameRuntime, LogicalKey, RuffleRuntime, TeeCpalAudioBackend};
+use bvn_runtime::{GameRuntime, LogicalKey, RuffleRuntime};
 use clap::Parser;
 use egui::{Color32, Pos2, Rect, TextureId, Vec2};
-use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
 use ruffle_core::events::MouseButton as RuffleMouseButton;
 use ruffle_render_wgpu::backend::{create_wgpu_instance, request_adapter_and_device};
 use ruffle_render_wgpu::descriptors::Descriptors;
@@ -27,21 +28,26 @@ const STAGE_W: u32 = 800;
 const STAGE_H: u32 = 600;
 
 #[derive(Debug, Parser)]
-#[command(name = "bvn-reborn", about = "Bleach vs Naruto 3.3 Native Rust + P2P")]
+#[command(name = "bvn-reborn", about = "Bleach vs Naruto 3.3 with online play")]
 struct CliArgs {
     /// Path to Bleach vs Naruto 3.3 game.swf
     #[arg(long)]
     swf: Option<PathBuf>,
+    /// Start without sound
+    #[arg(long)]
+    mute: bool,
     /// Log FPS, tick/render ms, and RSS memory every 2 seconds
     #[arg(long)]
     perf_log: bool,
     /// Enable verbose app/runtime/network debug logs (implies --perf-log)
     #[arg(long)]
     debug: bool,
-    /// Disable automatic background download when no local game.swf is found
-    #[arg(long)]
-    no_auto_download: bool,
 }
+
+/// Windows runs its own message loop while a window is dragged or resized, during which winit never
+/// reaches `about_to_wait`. Only user events still arrive, so they keep an online match going.
+#[derive(Debug)]
+struct Heartbeat;
 
 struct GpuState {
     window: Arc<Window>,
@@ -53,17 +59,19 @@ struct GpuState {
     egui_renderer: egui_wgpu::Renderer,
     local_texture_id: Option<TextureId>,
     local_texture_gen: u64,
-    remote_texture: Option<(wgpu::Texture, u16, u16, TextureId)>,
     last_stage_rect: Rect,
 }
 
 struct AppRunner {
     tokio_rt: tokio::runtime::Runtime,
     cli_swf: Option<PathBuf>,
-    no_auto_download: bool,
     perf_log: bool,
     config: AppConfig,
     input: InputState,
+    gamepads: Gamepads,
+    menu_navigator: MenuNavigator,
+    /// Gamepad presses waiting to reach the room menu as key presses.
+    menu_keys: Vec<egui::Event>,
     gpu: Option<GpuState>,
     controller: Option<OnlineController<RuffleRuntime>>,
     pending_mouse_pos: Option<(f64, f64)>,
@@ -95,10 +103,12 @@ impl AppRunner {
         Ok(Self {
             tokio_rt,
             cli_swf: cli.swf,
-            no_auto_download: cli.no_auto_download,
             perf_log: cli.perf_log || cli.debug,
             config,
             input,
+            gamepads: Gamepads::new(),
+            menu_navigator: MenuNavigator::default(),
+            menu_keys: Vec::new(),
             gpu: None,
             controller: None,
             pending_mouse_pos: None,
@@ -154,14 +164,19 @@ impl AppRunner {
             .copied()
             .ok_or_else(|| anyhow::anyhow!("no supported wgpu alpha modes"))?;
 
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::Fifo
+        };
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::Fifo,
-            desired_maximum_frame_latency: 2,
+            present_mode,
+            desired_maximum_frame_latency: 1,
             alpha_mode,
             view_formats: vec![],
         };
@@ -183,6 +198,7 @@ impl AppRunner {
         let descriptors = Arc::new(Descriptors::new(instance, adapter, device, queue));
         let egui_ctx = egui::Context::default();
         egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        install_style(&egui_ctx);
 
         let mut egui_winit = egui_winit::State::new(
             egui_ctx.clone(),
@@ -205,41 +221,24 @@ impl AppRunner {
             },
         );
 
-        let audio_tap: AudioTap = Arc::new(Mutex::new(None));
-        let audio_tap_factory = Arc::clone(&audio_tap);
-
+        let (stage_w, stage_h) = self.config.stage_resolution.dimensions();
         let runtime = RuffleRuntime::new_wgpu(
             Arc::clone(&descriptors),
-            STAGE_W,
-            STAGE_H,
+            stage_w,
+            stage_h,
             offline_storage_dir(),
-            move || match TeeCpalAudioBackend::new(Arc::clone(&audio_tap_factory)) {
-                Ok(audio) => Box::new(audio) as Box<dyn AudioBackend>,
-                Err(err) => {
-                    tracing::warn!("audio init failed ({err}), using NullAudioBackend");
-                    Box::new(NullAudioBackend::new())
-                }
-            },
         )?;
 
         let swf_path = discover_swf(
             self.cli_swf.as_deref(),
             self.config.last_swf_path.as_deref(),
         );
-        let mut controller = OnlineController::new(
+        let controller = OnlineController::new(
             self.tokio_rt.handle().clone(),
             runtime,
             swf_path,
             self.config.clone(),
         );
-        controller.attach_host_audio_tap(audio_tap);
-        if controller.has_swf() {
-            if controller.config().last_swf_path != self.config.last_swf_path {
-                controller.save_config();
-            }
-        } else if !self.no_auto_download {
-            controller.start_auto_download_swf();
-        }
 
         self.controller = Some(controller);
         self.gpu = Some(GpuState {
@@ -252,7 +251,6 @@ impl AppRunner {
             egui_renderer,
             local_texture_id: None,
             local_texture_gen: 0,
-            remote_texture: None,
             last_stage_rect: Rect::from_min_size(
                 Pos2::ZERO,
                 Vec2::new(STAGE_W as f32, STAGE_H as f32),
@@ -261,13 +259,31 @@ impl AppRunner {
         Ok(())
     }
 
+    /// Ticks do not wait for redraws: compositors stop redrawing hidden windows, and a match must
+    /// keep running for the other player when this window is covered.
+    fn run_due_ticks(&mut self) {
+        if Instant::now() >= self.next_tick() {
+            self.step_simulation();
+            if let Some(gpu) = &self.gpu {
+                gpu.window.request_redraw();
+            }
+        }
+    }
+
+    fn tick_duration(&self) -> Duration {
+        self.controller.as_ref().map_or(FIXED_DT, |controller| controller.tick_duration())
+    }
+
+    fn next_tick(&self) -> Instant {
+        self.last_tick + self.tick_duration().saturating_sub(self.accumulator)
+    }
+
     fn flush_pending_mouse_move(&mut self) {
         let Some((sx, sy)) = self.pending_mouse_pos.take() else {
             return;
         };
         if let Some(ctrl) = &mut self.controller
             && !ctrl.state().menu_open
-            && !ctrl.is_guest_viewing()
         {
             ctrl.runtime_mut().send_mouse_move(sx, sy);
         }
@@ -284,29 +300,45 @@ impl AppRunner {
         let now_ms = now.duration_since(self.start_instant).as_millis() as u64;
 
         let mut ticks = 0;
-        while self.accumulator >= FIXED_DT && ticks < 2 {
-            self.accumulator -= FIXED_DT;
+        let tick = self.tick_duration();
+        while self.accumulator >= tick && ticks < 2 {
+            self.accumulator -= tick;
             ticks += 1;
             let Some(ctrl) = &mut self.controller else {
                 continue;
             };
-            let menu_blocks_game = ctrl.state().menu_open;
-
-            if ctrl.is_guest_viewing() || ctrl.is_hosting_streaming() {
-                let local_mask = if menu_blocks_game {
-                    BvnInputMask::empty()
-                } else {
-                    self.input.local_p1_mask()
-                };
-                ctrl.step(local_mask, now_ms);
-            } else {
-                ctrl.step(BvnInputMask::empty(), now_ms);
-                if ctrl.has_swf() && !menu_blocks_game {
-                    let (p1, p2) = self.input.offline_p1_p2_masks();
-                    ctrl.runtime_mut().apply_player_inputs(p1, p2);
-                    ctrl.runtime_mut().tick_fixed();
-                } else if ctrl.has_swf() && menu_blocks_game {
+            let [pad1, pad2] = self.gamepads.poll();
+            if self.gamepads.take_menu_press() {
+                ctrl.state_mut().toggle_menu();
+            }
+            // Fed even while the menu is closed, so a held button is not a new press when it opens.
+            for event in self.menu_navigator.update(merge(pad1, pad2)) {
+                if !ctrl.state().menu_open {
+                    continue;
+                }
+                match event {
+                    MenuEvent::Close => ctrl.state_mut().toggle_menu(),
+                    MenuEvent::Key(key) => {
+                        self.menu_keys.extend([true, false].map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }));
+                    }
+                }
+            }
+            let menu_open = ctrl.state().menu_open;
+            let p1 = merge(self.input.p1_mask(), pad1);
+            // An online match cannot pause, so an open menu only stops our own fighter.
+            ctrl.step(if menu_open { BvnInputMask::empty() } else { p1 }, now_ms);
+            if !ctrl.in_online_game() && ctrl.has_swf() {
+                if menu_open {
                     ctrl.runtime_mut().release_all_inputs();
+                } else {
+                    ctrl.runtime_mut().apply_player_inputs(p1, merge(self.input.p2_mask(), pad2));
+                    ctrl.runtime_mut().tick_fixed();
                 }
             }
         }
@@ -321,94 +353,24 @@ impl AppRunner {
             return;
         };
 
-        let is_guest = ctrl.is_guest_viewing();
         let mut swf_render_ms = 0.0;
         let mut swf_rendered = false;
-        let remote_frame = if is_guest {
-            ctrl.take_latest_remote_frame()
-        } else {
-            if ctrl.has_swf() {
-                let s0 = Instant::now();
-                if ctrl.runtime_mut().render_frame() {
-                    swf_rendered = true;
-                    swf_render_ms = s0.elapsed().as_secs_f64() * 1000.0;
-                }
-            }
-            None
-        };
-        let local_tex_info = if is_guest {
-            None
-        } else {
-            ctrl.runtime().wgpu_texture()
-        };
         let has_swf = ctrl.has_swf();
-        let swf_download_progress = ctrl.state().swf_download_progress;
+        if has_swf {
+            let s0 = Instant::now();
+            if ctrl.runtime_mut().render_frame() {
+                swf_rendered = true;
+                swf_render_ms = s0.elapsed().as_secs_f64() * 1000.0;
+            }
+        }
+        let stage_texture = ctrl.runtime().wgpu_texture();
 
         let Some(gpu) = &mut self.gpu else {
             return;
         };
 
-        let active_tex = if is_guest {
-            if let Some((rgba, w, h)) = remote_frame {
-                let needs_recreate = gpu
-                    .remote_texture
-                    .as_ref()
-                    .is_none_or(|(_, tw, th, _)| *tw != w || *th != h);
-
-                if needs_recreate {
-                    if let Some((_, _, _, old_id)) = gpu.remote_texture.take() {
-                        gpu.egui_renderer.free_texture(&old_id);
-                    }
-                    let tex = gpu.descriptors.device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("bvn-remote-video-tex"),
-                        size: wgpu::Extent3d {
-                            width: w as u32,
-                            height: h as u32,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                        view_formats: &[],
-                    });
-                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-                    let id = gpu.egui_renderer.register_native_texture(
-                        &gpu.descriptors.device,
-                        &view,
-                        wgpu::FilterMode::Linear,
-                    );
-                    gpu.remote_texture = Some((tex, w, h, id));
-                }
-
-                if let Some((tex, _, _, _)) = &gpu.remote_texture {
-                    gpu.descriptors.queue.write_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: tex,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        &rgba,
-                        wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(w as u32 * 4),
-                            rows_per_image: Some(h as u32),
-                        },
-                        wgpu::Extent3d {
-                            width: w as u32,
-                            height: h as u32,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            }
-            gpu.remote_texture
-                .as_ref()
-                .map(|(_, w, h, id)| (*id, *w as f32, *h as f32))
-        } else {
-            if let Some((texture, _, _, tex_gen)) = local_tex_info {
+        let active_tex = {
+            if let Some((texture, _, _, tex_gen)) = stage_texture {
                 match gpu.local_texture_id {
                     None => {
                         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -434,16 +396,18 @@ impl AppRunner {
                 }
             }
             if has_swf {
+                let (sw, sh) = ctrl.runtime().stage_size();
                 gpu.local_texture_id
-                    .map(|id| (id, STAGE_W as f32, STAGE_H as f32))
+                    .map(|id| (id, sw as f32, sh as f32))
             } else {
                 None
             }
         };
 
-        let raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        let mut raw_input = gpu.egui_winit.take_egui_input(&gpu.window);
+        raw_input.events.append(&mut self.menu_keys);
         let mut new_stage_rect = gpu.last_stage_rect;
-        let p1_bindings = ctrl.config().p1_bindings.clone();
+        let config = ctrl.config().clone();
         let mut pending_actions = Vec::new();
 
         let full_output = gpu.egui_ctx.run_ui(raw_input, |ui| {
@@ -461,41 +425,10 @@ impl AppRunner {
                             rect,
                             egui::Image::new(egui::load::SizedTexture::new(id, fitted)),
                         );
-                    } else if is_guest {
-                        ui.centered_and_justified(|ui| {
-                            ui.colored_label(
-                                Color32::WHITE,
-                                "Connected to Host — waiting for first video frame...",
-                            );
-                        });
-                    } else if let Some((done, total)) = swf_download_progress {
-                        let pct = if total > 0 {
-                            (done as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
-                        } else {
-                            0.0
-                        };
-                        ui.centered_and_justified(|ui| {
-                            ui.colored_label(
-                                Color32::WHITE,
-                                format!(
-                                    "Downloading game.swf ({:.1} / {:.1} MB, {:.0}%)...",
-                                    done as f64 / 1_048_576.0,
-                                    total as f64 / 1_048_576.0,
-                                    pct
-                                ),
-                            );
-                        });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.colored_label(
-                                Color32::WHITE,
-                                "Press F1 to select game.swf or join a Host Room",
-                            );
-                        });
                     }
                 });
 
-            pending_actions = draw_overlay(ctrl.state_mut(), ui.ctx(), &p1_bindings, has_swf);
+            pending_actions = draw_overlay(ctrl.state_mut(), &config, has_swf, ui.ctx());
         });
         gpu.last_stage_rect = new_stage_rect;
 
@@ -587,7 +520,16 @@ impl AppRunner {
         }
 
         for action in pending_actions {
-            let rebind_updated = matches!(action, OverlayAction::UpdateP1Binding(_, _));
+            let action = match action {
+                OverlayAction::PasteAndJoin => OverlayAction::JoinRoom(
+                    gpu.egui_winit.clipboard_text().unwrap_or_default().trim().to_owned(),
+                ),
+                other => other,
+            };
+            let rebind_updated = matches!(
+                action,
+                OverlayAction::SetBinding(_, _) | OverlayAction::ResetBindings
+            );
             ctrl.handle_action(action);
             if rebind_updated {
                 let p1 = ctrl.config().p1_bindings.clone();
@@ -619,18 +561,11 @@ impl AppRunner {
             let avg_swf_render_ms =
                 (self.accum_swf_render_ms / self.perf_swf_renders.max(1) as f64) as f32;
             let avg_egui_ms = (self.accum_egui_present_ms / frames as f64) as f32;
-            let avg_render_ms =
-                ((self.accum_swf_render_ms + self.accum_egui_present_ms) / frames as f64) as f32;
             let max_frame_ms = self.max_frame_ms as f32;
             let rss_mb = read_rss_mb();
 
-            let (menu_open, has_swf) = if let Some(ctrl) = &mut self.controller {
-                let has_swf = ctrl.has_swf();
-                let st = ctrl.state_mut();
-                st.fps = display_fps;
-                st.frame_ms = avg_tick_ms + avg_render_ms;
-                st.rss_mb = rss_mb;
-                (st.menu_open, has_swf)
+            let (menu_open, has_swf) = if let Some(ctrl) = &self.controller {
+                (ctrl.state().menu_open, ctrl.has_swf())
             } else {
                 (true, false)
             };
@@ -669,7 +604,7 @@ impl AppRunner {
     }
 }
 
-impl ApplicationHandler for AppRunner {
+impl ApplicationHandler<Heartbeat> for AppRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_none()
             && let Err(err) = self.init_gpu(event_loop)
@@ -683,15 +618,17 @@ impl ApplicationHandler for AppRunner {
         let Some(gpu) = &mut self.gpu else {
             return;
         };
-        let resp = gpu.egui_winit.on_window_event(&gpu.window, &event);
-        if resp.repaint {
+        // The key being assigned to an action must not also move around the menu.
+        let assigning_key = matches!(event, WindowEvent::KeyboardInput { .. })
+            && self.controller.as_ref().is_some_and(|ctrl| ctrl.state().rebinding.is_some());
+        if !assigning_key && gpu.egui_winit.on_window_event(&gpu.window, &event).repaint {
             gpu.window.request_redraw();
         }
 
         match event {
             WindowEvent::CloseRequested => {
                 if let Some(ctrl) = &mut self.controller {
-                    ctrl.handle_action(OverlayAction::Disconnect);
+                    ctrl.handle_action(OverlayAction::LeaveRoom);
                 }
                 event_loop.exit();
             }
@@ -704,12 +641,7 @@ impl ApplicationHandler for AppRunner {
                 }
             }
             WindowEvent::Focused(false) => {
-                let _ = self.input.handle_focus_lost();
-                if let Some(ctrl) = &mut self.controller
-                    && !ctrl.is_guest_viewing()
-                {
-                    ctrl.runtime_mut().release_all_inputs();
-                }
+                self.input.release_all();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if !event.repeat
@@ -718,15 +650,23 @@ impl ApplicationHandler for AppRunner {
                     let pressed = event.state == ElementState::Pressed;
                     if pressed && code == KeyCode::F1 {
                         if let Some(ctrl) = &mut self.controller {
-                            ctrl.state_mut().menu_open = !ctrl.state().menu_open;
-                            ctrl.state_mut().waiting_rebind = None;
+                            ctrl.state_mut().toggle_menu();
                         }
+                        return;
+                    }
+                    if pressed
+                        && code == KeyCode::Escape
+                        && let Some(ctrl) = &mut self.controller
+                        && ctrl.state().menu_open
+                        && ctrl.state().rebinding.is_none()
+                    {
+                        ctrl.state_mut().toggle_menu();
                         return;
                     }
                     if pressed && code == KeyCode::F2 {
                         if let Some(ctrl) = &mut self.controller {
-                            let show = !ctrl.state().show_hud;
-                            ctrl.state_mut().show_hud = show;
+                            let show = !ctrl.config().show_hud;
+                            ctrl.handle_action(OverlayAction::SetHud(show));
                         }
                         return;
                     }
@@ -734,9 +674,9 @@ impl ApplicationHandler for AppRunner {
                     if let Some(logical) = map_winit_key(code) {
                         if let Some(ctrl) = &mut self.controller
                             && pressed
-                            && let Some(action) = ctrl.state_mut().waiting_rebind.take()
+                            && let Some(action) = ctrl.state_mut().rebinding.take()
                         {
-                            ctrl.handle_action(OverlayAction::UpdateP1Binding(action, logical));
+                            ctrl.handle_action(OverlayAction::SetBinding(action, logical));
                             let p1 = ctrl.config().p1_bindings.clone();
                             let p2 = ctrl.config().p2_bindings.clone();
                             self.input.update_bindings(p1, p2);
@@ -753,10 +693,10 @@ impl ApplicationHandler for AppRunner {
                 if rect.width() > 0.0 && rect.height() > 0.0
                     && let Some(ctrl) = &self.controller
                     && !ctrl.state().menu_open
-                    && !ctrl.is_guest_viewing()
                 {
-                    let sx = ((logical_pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
-                    let sy = ((logical_pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
+                    let (sw, sh) = ctrl.runtime().stage_size();
+                    let sx = ((logical_pos.x - rect.min.x) / rect.width()) * sw as f32;
+                    let sy = ((logical_pos.y - rect.min.y) / rect.height()) * sh as f32;
                     self.pending_mouse_pos = Some((sx as f64, sy as f64));
                 }
             }
@@ -775,10 +715,10 @@ impl ApplicationHandler for AppRunner {
                         self.flush_pending_mouse_move();
                         if let Some(ctrl) = &mut self.controller
                             && !ctrl.state().menu_open
-                            && !ctrl.is_guest_viewing()
                         {
-                            let sx = ((pos.x - rect.min.x) / rect.width()) * STAGE_W as f32;
-                            let sy = ((pos.y - rect.min.y) / rect.height()) * STAGE_H as f32;
+                            let (sw, sh) = ctrl.runtime().stage_size();
+                            let sx = ((pos.x - rect.min.x) / rect.width()) * sw as f32;
+                            let sy = ((pos.y - rect.min.y) / rect.height()) * sh as f32;
                             ctrl.runtime_mut().send_mouse_button(
                                 sx as f64,
                                 sy as f64,
@@ -789,23 +729,23 @@ impl ApplicationHandler for AppRunner {
                     }
                 }
             }
-            WindowEvent::RedrawRequested => {
-                self.step_simulation();
-                self.render();
-            }
+            WindowEvent::RedrawRequested => self.render(),
             _ => {}
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let next = self.last_tick + FIXED_DT.saturating_sub(self.accumulator);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(next));
-        if Instant::now() >= next
-            && let Some(gpu) = &self.gpu
-        {
-            gpu.window.request_redraw();
-        }
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: Heartbeat) {
+        self.run_due_ticks();
     }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.run_due_ticks();
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_tick()));
+    }
+}
+
+fn merge(a: BvnInputMask, b: BvnInputMask) -> BvnInputMask {
+    BvnInputMask::from_bits_truncate(a.bits() | b.bits())
 }
 
 fn read_rss_mb() -> u32 {
@@ -904,10 +844,19 @@ fn build_log_filter(debug: bool) -> tracing_subscriber::EnvFilter {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
+    bvn_runtime::sync_audio::set_muted(cli.mute);
     tracing_subscriber::fmt()
         .with_env_filter(build_log_filter(cli.debug))
         .init();
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<Heartbeat>::with_user_event().build()?;
+    if cfg!(windows) {
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || {
+            while proxy.send_event(Heartbeat).is_ok() {
+                std::thread::sleep(FIXED_DT / 2);
+            }
+        });
+    }
     let mut app = AppRunner::new(cli)?;
     event_loop.run_app(&mut app)?;
     Ok(())

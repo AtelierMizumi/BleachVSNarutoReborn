@@ -1,0 +1,1078 @@
+diff --git a/core/Cargo.toml b/core/Cargo.toml
+index df157866..22a50ca3 100644
+--- a/core/Cargo.toml
++++ b/core/Cargo.toml
+@@ -12,6 +12,7 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
++libm = "0.2.16"
+ async-channel = { workspace = true }
+ bitflags = { workspace = true }
+ bitstream-io = { workspace = true }
+diff --git a/core/src/avm1/activation.rs b/core/src/avm1/activation.rs
+index adea4a13..b5d2ca45 100644
+--- a/core/src/avm1/activation.rs
++++ b/core/src/avm1/activation.rs
+@@ -26,7 +26,6 @@ use std::fmt;
+ use swf::avm1::read::Reader;
+ use swf::avm1::types::*;
+ use url::form_urlencoded;
+-use web_time::Instant;
+ 
+ use super::object_reference::MovieClipReference;
+ 
+@@ -1262,7 +1261,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
+             *self.context.time_offset += 1;
+         }
+ 
+-        let time = Instant::now()
++        let time = self.context.virtual_now
+             .duration_since(self.context.start_time)
+             .as_millis() as u32;
+         let result = time.wrapping_add(*self.context.time_offset);
+diff --git a/core/src/avm2/dynamic_map.rs b/core/src/avm2/dynamic_map.rs
+index 6a0c92a1..d5e37e60 100644
+--- a/core/src/avm2/dynamic_map.rs
++++ b/core/src/avm2/dynamic_map.rs
+@@ -3,7 +3,6 @@ use crate::string::AvmString;
+ use fnv::FnvBuildHasher;
+ use gc_arena::Collect;
+ use hashbrown::HashTable;
+-use hashbrown::hash_table::Entry;
+ use std::cell::Cell;
+ use std::hash::{BuildHasher, Hash};
+ 
+@@ -28,18 +27,22 @@ pub enum DynamicKey<'gc> {
+ 
+ /// A HashMap designed for dynamic properties on an object.
+ ///
+-/// Uses `HashTable` directly to expose stable bucket indices, which are
+-/// needed for correct iteration when entries are added or removed mid-iteration.
++/// Entries live in insertion order in `slots`, and `table` only finds them by key. Enumeration
++/// follows the slots, so it depends neither on the addresses of object keys nor on the platform's
++/// hash table implementation; both would make two lockstep peers run scripts in different orders.
++/// Removal leaves an empty slot behind, which keeps slot indices stable during iteration.
+ #[derive(Debug, Clone, Collect)]
+ #[collect(no_drop)]
+ pub struct DynamicMap<K, V> {
+-    table: HashTable<(K, DynamicProperty<V>)>,
++    slots: Vec<Option<(K, DynamicProperty<V>)>>,
++    #[collect(require_static)]
++    table: HashTable<usize>,
+     #[collect(require_static)]
+     hasher: FnvBuildHasher,
+     // The last index that was given back to flash
+     #[collect(require_static)]
+     public_index: Cell<usize>,
+-    // The actual bucket index that represents where an item is in the table
++    // The slot index that represents where an item is in the table
+     #[collect(require_static)]
+     real_index: Cell<usize>,
+ }
+@@ -57,6 +60,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+ 
+     pub fn new() -> Self {
+         Self {
++            slots: Vec::new(),
+             table: HashTable::new(),
+             hasher: FnvBuildHasher::default(),
+             public_index: Cell::new(0),
+@@ -64,24 +68,32 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         }
+     }
+ 
+-    pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
+-        let hash = self.hash_key(key);
++    /// Returns the slot holding `key`.
++    fn find(&self, key: &K) -> Option<usize> {
++        let slots = &self.slots;
++        self.table
++            .find(self.hash_key(key), |&i| {
++                slots[i].as_ref().is_some_and(|(k, _)| k == key)
++            })
++            .copied()
++    }
+ 
+-        self.table.find(hash, |(k, _)| k == key).map(|(_, v)| v)
++    pub fn get(&self, key: &K) -> Option<&DynamicProperty<V>> {
++        self.find(key)
++            .and_then(|i| self.slots[i].as_ref())
++            .map(|(_, v)| v)
+     }
+ 
+     pub fn contains_key(&self, key: &K) -> bool {
+-        let hash = self.hash_key(key);
+-
+-        self.table.find(hash, |(k, _)| k == key).is_some()
++        self.find(key).is_some()
+     }
+ 
+     pub fn iter(&self) -> impl Iterator<Item = (&K, &DynamicProperty<V>)> {
+-        self.table.iter().map(|(k, v)| (k, v))
++        self.slots.iter().flatten().map(|(k, v)| (k, v))
+     }
+ 
+     pub fn keys(&self) -> impl Iterator<Item = &K> {
+-        self.table.iter().map(|(k, _)| k)
++        self.slots.iter().flatten().map(|(k, _)| k)
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -92,14 +104,14 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         self.table.is_empty()
+     }
+ 
+-    /// Gets the bucket index from the current public index.
++    /// Gets the slot index from the current public index.
+     /// Returns `None` if the index is out of bounds.
+     fn public_to_real_index(&self, index: usize) -> Option<usize> {
+         let mut count = 0;
+-        let num_buckets = self.table.num_buckets();
++        let num_slots = self.slots.len();
+ 
+-        for i in 0..num_buckets {
+-            if let Some((_, v)) = self.table.get_bucket(i)
++        for i in 0..num_slots {
++            if let Some((_, v)) = self.slots[i].as_ref()
+                 && v.enumerable
+             {
+                 count += 1;
+@@ -114,45 +126,49 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+     }
+ 
+     pub fn insert(&mut self, key: K, new_value: V) {
+-        let hash = self.hash_key(&key);
+-
+-        match self
+-            .table
+-            .entry(hash, |(k, _)| *k == key, |(k, _)| self.hasher.hash_one(k))
+-        {
+-            Entry::Occupied(mut occupied) => {
+-                // NOTE: When inserting a new value into an already-occupied entry,
+-                // the value of the `enumerable` field isn't reset to `true`
+-                occupied.get_mut().1.value = new_value;
++        if let Some(i) = self.find(&key) {
++            // NOTE: When inserting a new value into an already-occupied entry,
++            // the value of the `enumerable` field isn't reset to `true`
++            if let Some((_, prop)) = &mut self.slots[i] {
++                prop.value = new_value;
+             }
+-            Entry::Vacant(vacant) => {
+-                vacant.insert((
+-                    key,
+-                    DynamicProperty {
+-                        value: new_value,
+-                        enumerable: true,
+-                    },
+-                ));
++            return;
++        }
++
++        // Reclaim empty slots only when the storage would grow anyway, like a rehash.
++        if self.slots.len() == self.slots.capacity() && self.table.len() < self.slots.len() {
++            self.slots.retain(Option::is_some);
++            self.table.clear();
++            for i in 0..self.slots.len() {
++                self.index_slot(i);
+             }
+         }
++
++        self.slots.push(Some((
++            key,
++            DynamicProperty {
++                value: new_value,
++                enumerable: true,
++            },
++        )));
++        self.index_slot(self.slots.len() - 1);
+     }
+ 
+-    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
+-        let hash = self.hash_key(key);
++    /// Makes the entry in slot `i` findable by its key.
++    fn index_slot(&mut self, i: usize) {
++        let (slots, hasher) = (&self.slots, &self.hasher);
++        let hash_of = |i: usize| slots[i].as_ref().map_or(0, |(k, _)| hasher.hash_one(k));
++        self.table.insert_unique(hash_of(i), i, |&i| hash_of(i));
++    }
+ 
+-        match self.table.find_entry(hash, |(k, _)| k == key) {
+-            Ok(occupied) => Some(occupied.remove().0.1),
+-            Err(_) => None,
++    pub fn remove(&mut self, key: &K) -> Option<DynamicProperty<V>> {
++        let i = self.find(key)?;
++        if let Ok(entry) = self.table.find_entry(self.hash_key(key), |&other| other == i) {
++            entry.remove();
+         }
++        self.slots[i].take().map(|(_, v)| v)
+     }
+ 
+-    // NOTE: Per the docs on `HashTable::find_bucket_index`, bucket indices are
+-    // "only meaningful as long as the table is not resized and no entries are
+-    // added or removed". The current implementation uses tombstones and never
+-    // moves elements, so indices of other entries are preserved on removal in
+-    // practice, but this is not a guaranteed API contract and should not be
+-    // relied on long-term.
+-    // https://docs.rs/hashbrown/0.16.1/hashbrown/struct.HashTable.html#method.find_bucket_index
+     pub fn next(&self, index: usize) -> Option<usize> {
+         // Start iteration from the beginning
+         if index == 0 {
+@@ -184,11 +200,11 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+         }
+ 
+         let real = self.real_index.get() + 1;
+-        let num_buckets = self.table.num_buckets();
++        let num_slots = self.slots.len();
+ 
+-        if !self.table.is_empty() && real < num_buckets {
+-            for i in real..num_buckets {
+-                if let Some((_, v)) = self.table.get_bucket(i)
++        if !self.table.is_empty() && real < num_slots {
++            for i in real..num_slots {
++                if let Some((_, v)) = self.slots[i].as_ref()
+                     && v.enumerable
+                 {
+                     self.real_index.set(i);
+@@ -208,7 +224,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+             self.real_index.get()
+         };
+ 
+-        self.table.get_bucket(real_index)
++        self.slots.get(real_index)?.as_ref()
+     }
+ 
+     pub fn key_at(&self, index: usize) -> Option<&K> {
+@@ -220,9 +236,9 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
+     }
+ 
+     pub fn set_enumerable(&mut self, key: &K, enumerable: bool) {
+-        let hash = self.hash_key(key);
+-
+-        if let Some((_, prop)) = self.table.find_mut(hash, |(k, _)| k == key) {
++        if let Some(i) = self.find(key)
++            && let Some((_, prop)) = &mut self.slots[i]
++        {
+             prop.enumerable = enumerable;
+         }
+     }
+@@ -233,6 +249,66 @@ mod tests {
+ 
+     use super::DynamicMap;
+ 
++    /// Hashes like an object key would if it were allocated at another address.
++    #[derive(PartialEq, Eq, Clone, Copy, Debug)]
++    struct Addressed(u32, u64);
++
++    impl std::hash::Hash for Addressed {
++        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++            state.write_u64(self.1);
++        }
++    }
++
++    fn enumerate(map: &DynamicMap<Addressed, i32>) -> Vec<u32> {
++        let mut out = vec![];
++        let mut current = 0;
++        while let Some(next) = map.next(current) {
++            out.push(map.key_at(next).unwrap().0);
++            current = next;
++        }
++        out
++    }
++
++    #[test]
++    fn enumeration_order_does_not_depend_on_addresses() {
++        for salt in [0x1000u64, 0x7f3a_1230, 0x5555_0040_0980] {
++            let key = |id: u32| Addressed(id, salt.wrapping_mul(u64::from(id) * 2 + 1));
++            let mut map = DynamicMap::new();
++            for id in 0..40 {
++                map.insert(key(id), 0);
++            }
++            for id in (0..40).filter(|id| id % 3 != 0) {
++                assert!(map.remove(&key(id)).is_some());
++            }
++            map.insert(key(100), 0);
++            map.insert(key(3), 7);
++            let expected: Vec<u32> = (0..40).step_by(3).chain([100]).collect();
++            assert_eq!(enumerate(&map), expected);
++            assert_eq!(map.len(), expected.len());
++            assert_eq!(map.get(&key(3)).unwrap().value, 7);
++            assert!(!map.contains_key(&key(1)));
++        }
++    }
++
++    #[test]
++    fn removing_the_current_entry_keeps_enumerating_the_rest() {
++        let key = |id: u32| Addressed(id, u64::from(id));
++        let mut map = DynamicMap::new();
++        for id in 0..10 {
++            map.insert(key(id), 0);
++        }
++        let mut seen = vec![];
++        let mut current = 0;
++        while let Some(next) = map.next(current) {
++            let id = *map.key_at(next).unwrap();
++            seen.push(id.0);
++            map.remove(&id);
++            current = next;
++        }
++        assert_eq!(seen, (0..10).collect::<Vec<_>>());
++        assert!(map.is_empty());
++    }
++
+     #[test]
+     fn test_dynamic_map() {
+         let mut map: DynamicMap<&'static str, i32> = DynamicMap::new();
+diff --git a/core/src/avm2/globals/flash/utils.rs b/core/src/avm2/globals/flash/utils.rs
+index 2acc2972..e801f0b9 100644
+--- a/core/src/avm2/globals/flash/utils.rs
++++ b/core/src/avm2/globals/flash/utils.rs
+@@ -8,7 +8,6 @@ use crate::avm2::{Activation, Error, Value};
+ use crate::string::AvmString;
+ use crate::string::WString;
+ use std::fmt::Write;
+-use web_time::Instant;
+ 
+ pub mod byte_array;
+ pub mod dictionary;
+@@ -21,7 +20,7 @@ pub fn get_timer<'gc>(
+     _this: Value<'gc>,
+     _args: FunctionArgs<'_, 'gc>,
+ ) -> Result<Value<'gc>, Error<'gc>> {
+-    Ok((Instant::now()
++    Ok((activation.context.virtual_now
+         .duration_since(activation.context.start_time)
+         .as_millis() as u32)
+         .into())
+diff --git a/core/src/avm2/globals/math.rs b/core/src/avm2/globals/math.rs
+index b423a4e0..80bab171 100644
+--- a/core/src/avm2/globals/math.rs
++++ b/core/src/avm2/globals/math.rs
+@@ -23,17 +23,17 @@ macro_rules! wrap_std {
+ }
+ 
+ wrap_std!(abs, f64::abs);
+-wrap_std!(acos, f64::acos);
+-wrap_std!(asin, f64::asin);
+-wrap_std!(atan, f64::atan);
++wrap_std!(acos, libm::acos);
++wrap_std!(asin, libm::asin);
++wrap_std!(atan, libm::atan);
+ wrap_std!(ceil, f64::ceil);
+-wrap_std!(cos, f64::cos);
+-wrap_std!(exp, f64::exp);
++wrap_std!(cos, libm::cos);
++wrap_std!(exp, libm::exp);
+ wrap_std!(floor, f64::floor);
+-wrap_std!(log, f64::ln);
+-wrap_std!(sin, f64::sin);
++wrap_std!(log, libm::log);
++wrap_std!(sin, libm::sin);
+ wrap_std!(sqrt, f64::sqrt);
+-wrap_std!(tan, f64::tan);
++wrap_std!(tan, libm::tan);
+ 
+ pub fn call_handler<'gc>(
+     activation: &mut Activation<'_, 'gc>,
+@@ -71,7 +71,7 @@ pub fn atan2<'gc>(
+     let y = args.get_f64(0);
+     let x = args.get_f64(1);
+ 
+-    Ok(f64::atan2(y, x).into())
++    Ok(libm::atan2(y, x).into())
+ }
+ 
+ pub fn max<'gc>(
+@@ -140,7 +140,7 @@ pub fn pow<'gc>(
+         }
+     }
+ 
+-    Ok(f64::powf(n, p).into())
++    Ok(libm::pow(n, p).into())
+ }
+ 
+ pub fn random<'gc>(
+diff --git a/core/src/avm2/globals/number.rs b/core/src/avm2/globals/number.rs
+index 183337a3..ecf9fd9d 100644
+--- a/core/src/avm2/globals/number.rs
++++ b/core/src/avm2/globals/number.rs
+@@ -67,18 +67,18 @@ fn to_fixed(number: f64, digits: usize) -> String {
+ }
+ 
+ fn to_precision(number: f64, wanted_digits: usize) -> String {
+-    let mut available_digits = number.abs().log10().floor();
++    let mut available_digits = libm::log10(number.abs()).floor();
+     if available_digits.is_nan() || available_digits.is_infinite() {
+         available_digits = 1.0;
+     }
+ 
+-    let precision = (number * 10.0_f64.powf(wanted_digits as f64 - available_digits - 1.0)).floor()
+-        / 10.0_f64.powf(wanted_digits as f64 - available_digits - 1.0);
++    let precision = (number * libm::pow(10.0, wanted_digits as f64 - available_digits - 1.0)).floor()
++        / libm::pow(10.0, wanted_digits as f64 - available_digits - 1.0);
+ 
+     if (wanted_digits as f64) <= available_digits {
+         format!(
+             "{}e{}{}",
+-            precision / 10.0_f64.powf(available_digits),
++            precision / libm::pow(10.0, available_digits),
+             if available_digits < 0.0 { "-" } else { "+" },
+             available_digits.abs()
+         )
+diff --git a/core/src/avm2/method.rs b/core/src/avm2/method.rs
+index 9838a5db..1d8ef2b4 100644
+--- a/core/src/avm2/method.rs
++++ b/core/src/avm2/method.rs
+@@ -7,9 +7,9 @@ use crate::avm2::error::{
+     Error, Error1014Type, make_error_1014, make_error_1027, make_error_1079, make_error_1107,
+ };
+ use crate::avm2::function::FunctionArgs;
+-use crate::avm2::object::{ClassObject, FunctionObject};
++use crate::avm2::object::{ClassObject, FunctionObject, FunctionObjectWeak};
+ use crate::avm2::script::TranslationUnit;
+-use crate::avm2::value::{Value, ValueKey, abc_default_value};
++use crate::avm2::value::{ReceiverKey, Value, abc_default_value};
+ use crate::avm2::verify::VerifiedMethodInfo;
+ use crate::string::AvmString;
+ use crate::tag_utils::SwfMovie;
+@@ -17,7 +17,6 @@ use gc_arena::barrier::{Write, unlock};
+ use gc_arena::lock::{OnceLock, RefLock};
+ use gc_arena::{Collect, Gc, Mutation};
+ use std::borrow::Cow;
+-use std::cell::RefMut;
+ use std::collections::HashMap;
+ use std::rc::Rc;
+ use swf::avm2::types::{
+@@ -132,8 +131,9 @@ struct MethodData<'gc> {
+ 
+     /// Bound methods associated with this `Method`.
+     ///
+-    /// TODO: This should be a weak map
+-    bound_methods: RefLock<HashMap<ValueKey<'gc>, FunctionObject<'gc>>>,
++    /// Holds its entries weakly: a bound method keeps its receiver alive, so a strong map would leak
++    /// every object whose method was ever extracted (such as clips calling `addFrameScript`).
++    bound_methods: RefLock<HashMap<ReceiverKey, FunctionObjectWeak<'gc>>>,
+ 
+     /// Whether or not this method was declared as a free-standing function.
+     ///
+@@ -464,11 +464,25 @@ impl<'gc> Method<'gc> {
+         }
+     }
+ 
+-    pub fn bound_methods(
+-        &self,
++    /// Returns this method bound to `receiver`, creating it unless one is still in use.
++    pub fn bound_to(
++        self,
+         mc: &Mutation<'gc>,
+-    ) -> RefMut<'_, HashMap<ValueKey<'gc>, FunctionObject<'gc>>> {
+-        unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut()
++        receiver: Value<'gc>,
++        create: impl FnOnce() -> FunctionObject<'gc>,
++    ) -> FunctionObject<'gc> {
++        let mut map = unlock!(Gc::write(mc, self.0), MethodData, bound_methods).borrow_mut();
++        let key = ReceiverKey::new(receiver);
++        if let Some(existing) = map.get(&key).and_then(|weak| weak.0.upgrade(mc)) {
++            return FunctionObject(existing);
++        }
++        // Drop dead entries before growing, which keeps the cost amortized.
++        if map.len() == map.capacity() {
++            map.retain(|_, weak| weak.0.upgrade(mc).is_some());
++        }
++        let bound = create();
++        map.insert(key, FunctionObjectWeak(Gc::downgrade(bound.0)));
++        bound
+     }
+ 
+     pub fn is_function(self) -> bool {
+diff --git a/core/src/avm2/value.rs b/core/src/avm2/value.rs
+index 7c137dfd..cd7ca4b2 100644
+--- a/core/src/avm2/value.rs
++++ b/core/src/avm2/value.rs
+@@ -19,7 +19,7 @@ use gc_arena::Collect;
+ use num_bigint::BigInt;
+ use num_traits::{ToPrimitive, Zero};
+ use ruffle_macros::istr;
+-use std::hash::{Hash, Hasher};
++use std::hash::Hash;
+ use std::mem::size_of;
+ use swf::avm2::types::DefaultValue as AbcDefaultValue;
+ 
+@@ -1937,66 +1937,28 @@ impl<'gc> Value<'gc> {
+     }
+ }
+ 
+-#[derive(Clone, Collect, Copy)]
+-#[collect(no_drop)]
+-pub struct ValueKey<'gc>(pub Value<'gc>);
+-
+-impl PartialEq for ValueKey<'_> {
+-    fn eq(&self, other: &Self) -> bool {
+-        match (self.0, other.0) {
+-            (Value::Undefined, Value::Undefined) => true,
+-            (Value::Null, Value::Null) => true,
+-            (Value::Bool(a), Value::Bool(b)) => a == b,
+-            (Value::Number(a), Value::Number(b)) => {
+-                // The behavior here is very odd in FP, see the
+-                // `avm2/weird_number_bound_methods` test. This behavior is
+-                // close enough for now.
+-                a.to_bits() == b.to_bits()
+-            }
+-            (Value::Integer(a), Value::Integer(b)) => a == b,
+-            (Value::String(a), Value::String(b)) => {
+-                // This actually uses pointer equality! This means that
+-                // "a" + "bc" and "abc" are considered different strings, since
+-                // the former isn't interned.
+-                AvmString::ptr_eq(&a, &b)
+-            }
+-            (Value::Object(a), Value::Object(b)) => Object::ptr_eq(a, b),
+-            _ => false,
+-        }
+-    }
+-}
+-
+-impl Eq for ValueKey<'_> {}
+-
+-impl Hash for ValueKey<'_> {
+-    fn hash<H: Hasher>(&self, state: &mut H) {
+-        match self.0 {
+-            Value::Undefined => {
+-                state.write_u8(0);
+-            }
+-            Value::Null => {
+-                state.write_u8(1);
+-            }
+-            Value::Bool(b) => {
+-                state.write_u8(2);
+-                state.write_u8(b as u8);
+-            }
+-            Value::Number(n) => {
+-                state.write_u8(3);
+-                state.write_u64(n.to_bits());
+-            }
+-            Value::Integer(i) => {
+-                state.write_u8(4);
+-                state.write_i32(i);
+-            }
+-            Value::String(s) => {
+-                state.write_u8(5);
+-                state.write_usize(s.as_ptr() as usize);
+-            }
+-            Value::Object(o) => {
+-                state.write_u8(6);
+-                state.write_usize(o.as_ptr() as usize);
+-            }
++/// Identifies the receiver of a bound method without keeping it alive.
++///
++/// Strings are compared by pointer: "a" + "bc" and "abc" are considered different receivers, since
++/// the former isn't interned. Numbers are compared by bits; the behavior in FP is very odd, see
++/// the `avm2/weird_number_bound_methods` test.
++///
++/// An address may be reused once its receiver is dead, so a key is only meaningful together with a
++/// live bound method, which holds its receiver.
++#[derive(Clone, Collect, Copy, PartialEq, Eq, Hash)]
++#[collect(require_static)]
++pub struct ReceiverKey(u8, u64);
++
++impl ReceiverKey {
++    pub fn new(receiver: Value<'_>) -> Self {
++        match receiver {
++            Value::Undefined => Self(0, 0),
++            Value::Null => Self(1, 0),
++            Value::Bool(b) => Self(2, u64::from(b)),
++            Value::Number(n) => Self(3, n.to_bits()),
++            Value::Integer(i) => Self(4, i as u64),
++            Value::String(s) => Self(5, s.as_ptr() as usize as u64),
++            Value::Object(o) => Self(6, o.as_ptr() as usize as u64),
+         }
+     }
+ }
+diff --git a/core/src/avm2/vtable.rs b/core/src/avm2/vtable.rs
+index 64e42c5d..76ff09b9 100644
+--- a/core/src/avm2/vtable.rs
++++ b/core/src/avm2/vtable.rs
+@@ -7,7 +7,7 @@ use crate::avm2::property::{Property, PropertyClass};
+ use crate::avm2::property_map::PropertyMap;
+ use crate::avm2::scope::ScopeChain;
+ use crate::avm2::traits::{Trait, TraitKind};
+-use crate::avm2::value::{Value, ValueKey};
++use crate::avm2::value::Value;
+ use crate::avm2::{Class, Multiname, Namespace, QName};
+ use crate::context::UpdateContext;
+ use crate::string::{AvmString, StringContext};
+@@ -572,8 +572,8 @@ impl<'gc> VTable<'gc> {
+     ) -> FunctionObject<'gc> {
+         let full_method = self.get_full_method(disp_id).expect("Valid disp id passed");
+ 
+-        let mut bound_methods = full_method.method.bound_methods(context.gc());
+-        let entry = bound_methods.entry(ValueKey(receiver)).or_insert_with(|| {
++        let mc = context.gc();
++        full_method.method.bound_to(mc, receiver, || {
+             FunctionObject::from_method(
+                 context,
+                 full_method.method,
+@@ -581,9 +581,7 @@ impl<'gc> VTable<'gc> {
+                 Some(receiver),
+                 full_method.super_class_obj,
+             )
+-        });
+-
+-        *entry
++        })
+     }
+ 
+     pub fn public_properties(self) -> impl Iterator<Item = (AvmString<'gc>, Property)> {
+diff --git a/core/src/avm_rng.rs b/core/src/avm_rng.rs
+index cee7f19b..867dd42c 100644
+--- a/core/src/avm_rng.rs
++++ b/core/src/avm_rng.rs
+@@ -15,6 +15,11 @@ pub struct AvmRng {
+ }
+ 
+ impl AvmRng {
++    /// Raw generator state, used to compare two lockstep peers.
++    pub fn state(&self) -> u32 {
++        self.u_value
++    }
++
+     fn init_with_seed(&mut self, seed: u32) {
+         self.u_value = seed;
+     }
+diff --git a/core/src/context.rs b/core/src/context.rs
+index 8b02cb56..92cdf9c1 100644
+--- a/core/src/context.rs
++++ b/core/src/context.rs
+@@ -192,6 +192,7 @@ pub struct UpdateContext<'gc> {
+ 
+     /// The instant at which the SWF was launched.
+     pub start_time: Instant,
++    pub virtual_now: Instant,
+ 
+     /// The instant at which the current update started.
+     pub update_start: Instant,
+diff --git a/core/src/display_object.rs b/core/src/display_object.rs
+index 61b8ae19..4f3815c0 100644
+--- a/core/src/display_object.rs
++++ b/core/src/display_object.rs
+@@ -504,8 +504,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+             // This can produce some surprising results due to the overlap between flipping/rotation/skewing.
+             // For example, in Flash, using Modify->Transform->Flip Horizontal and then tracing _xscale, _yscale, and _rotation
+             // will output 100, 100, and 180. (a horizontal flip could also be a 180 degree skew followed by 180 degree rotation!)
+-            let rotation_x = f64::atan2(b, a);
+-            let rotation_y = f64::atan2(-c, d);
++            let rotation_x = libm::atan2(b, a);
++            let rotation_y = libm::atan2(-c, d);
+             let scale_x = f64::sqrt(a * a + b * b);
+             let scale_y = f64::sqrt(c * c + d * d);
+             self.rotation.set(Degrees::from_radians(rotation_x));
+@@ -540,10 +540,10 @@ impl<'gc> DisplayObjectBase<'gc> {
+         }
+ 
+         let skew = self.skew.get();
+-        let cos_x = f64::cos(degrees.into_radians());
+-        let sin_x = f64::sin(degrees.into_radians());
+-        let cos_y = f64::cos(degrees.into_radians() + skew);
+-        let sin_y = f64::sin(degrees.into_radians() + skew);
++        let cos_x = libm::cos(degrees.into_radians());
++        let sin_x = libm::sin(degrees.into_radians());
++        let cos_y = libm::cos(degrees.into_radians() + skew);
++        let sin_y = libm::sin(degrees.into_radians() + skew);
+         let scale_x = self.scale_x.get().unit();
+         let scale_y = self.scale_y.get().unit();
+         let mut matrix = self.matrix.get();
+@@ -581,8 +581,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+             rot = 0.0;
+         }
+ 
+-        let cos = f64::cos(rot);
+-        let sin = f64::sin(rot);
++        let cos = libm::cos(rot);
++        let sin = libm::sin(rot);
+         let mut matrix = self.matrix.get();
+         matrix.a = (cos * value.unit()) as f32;
+         matrix.b = (sin * value.unit()) as f32;
+@@ -617,8 +617,8 @@ impl<'gc> DisplayObjectBase<'gc> {
+         }
+ 
+         let skew = self.skew.get();
+-        let cos = f64::cos(rot + skew);
+-        let sin = f64::sin(rot + skew);
++        let cos = libm::cos(rot + skew);
++        let sin = libm::sin(rot + skew);
+         let mut matrix = self.matrix.get();
+         matrix.c = (-sin * value.unit()) as f32;
+         matrix.d = (cos * value.unit()) as f32;
+@@ -1763,8 +1763,8 @@ pub trait TDisplayObject<'gc>:
+         let prev_scale_x = self.scale_x().unit();
+         let prev_scale_y = self.scale_y().unit();
+         let rotation = self.rotation();
+-        let cos = f64::abs(f64::cos(rotation.into_radians()));
+-        let sin = f64::abs(f64::sin(rotation.into_radians()));
++        let cos = f64::abs(libm::cos(rotation.into_radians()));
++        let sin = f64::abs(libm::sin(rotation.into_radians()));
+         let mut new_scale_x = aspect_ratio * (cos * target_scale_x + sin * target_scale_y)
+             / ((cos + aspect_ratio * sin) * (aspect_ratio * cos + sin));
+         let mut new_scale_y =
+@@ -1810,8 +1810,8 @@ pub trait TDisplayObject<'gc>:
+         let prev_scale_x = self.scale_x().unit();
+         let prev_scale_y = self.scale_y().unit();
+         let rotation = self.rotation();
+-        let cos = f64::abs(f64::cos(rotation.into_radians()));
+-        let sin = f64::abs(f64::sin(rotation.into_radians()));
++        let cos = f64::abs(libm::cos(rotation.into_radians()));
++        let sin = f64::abs(libm::sin(rotation.into_radians()));
+         let mut new_scale_x =
+             (aspect_ratio * cos * prev_scale_x + sin * prev_scale_y) / (aspect_ratio * cos + sin);
+         let mut new_scale_y = aspect_ratio * (sin * target_scale_x + cos * target_scale_y)
+@@ -2504,8 +2504,18 @@ pub trait TDisplayObject<'gc>:
+     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
+         let this = self.base();
+         this.clear_invalidate_flag();
++        self.settle_before_render();
++    }
++
++    /// The part of `pre_render` that scripts can observe.
++    #[no_dynamic]
++    fn settle_before_render(self) {
++        let this = self.base();
+         this.scroll_rect
+             .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
++        if let Some(text) = self.as_edit_text() {
++            text.apply_autosize_bounds();
++        }
+     }
+ 
+     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
+diff --git a/core/src/display_object/avm2_button.rs b/core/src/display_object/avm2_button.rs
+index 02f3cce0..d7dbf463 100644
+--- a/core/src/display_object/avm2_button.rs
++++ b/core/src/display_object/avm2_button.rs
+@@ -319,6 +319,11 @@ impl<'gc> Avm2Button<'gc> {
+         children.into_iter().filter_map(Lock::get)
+     }
+ 
++    /// The child shown for the current state; it is drawn but is not on a render list.
++    pub fn current_state_child(self) -> Option<DisplayObject<'gc>> {
++        self.get_state_child(self.0.state.get().into())
++    }
++
+     /// Get the display object that represents a particular button state.
+     pub fn get_state_child(self, state: swf::ButtonState) -> Option<DisplayObject<'gc>> {
+         match state {
+diff --git a/core/src/player.rs b/core/src/player.rs
+index 2ff44500..a0597581 100644
+--- a/core/src/player.rs
++++ b/core/src/player.rs
+@@ -394,6 +394,15 @@ pub struct Player {
+ 
+     /// The instant at which the SWF was launched.
+     start_time: Instant,
++    virtual_time_ms: f64,
++
++    /// When set, garbage is collected in full every this many ticks and at no other time.
++    ///
++    /// Unreachable orphan clips keep running their scripts until they are collected, so the moment
++    /// of collection is visible to the game. The default incremental collector paces itself by
++    /// allocation size, which may differ between platforms.
++    gc_interval_ticks: Option<u32>,
++    ticks_since_gc: u32,
+ 
+     /// The maximum amount of time that can be called before a `Error::ExecutionTimeout`
+     /// is raised. This defaults to 15 seconds but can be changed.
+@@ -507,32 +516,6 @@ impl Player {
+         });
+     }
+ 
+-    /// Get rough estimate of the max # of times we can update the frame.
+-    ///
+-    /// In some cases, we might want to update several times in a row.
+-    /// For example, if the game runs at 60FPS, but the host runs at 30FPS
+-    /// Or if for some reason the we miss a couple of frames.
+-    /// However, if the code is simply slow, this is the opposite of what we want;
+-    /// If run_frame() consistently takes say 100ms, we don't want `tick` to try to "catch up",
+-    /// as this will only make it worse.
+-    ///
+-    /// This rough heuristic manages this job; for example if average run_frame()
+-    /// takes more than 1/3 of frame_time, we shouldn't run it more than twice in a row.
+-    /// This logic is far from perfect, as it doesn't take into account
+-    /// that things like rendering also take time. But for now it's good enough.
+-    fn max_frames_per_tick(&self) -> u32 {
+-        const MAX_FRAMES_PER_TICK: u32 = 5;
+-
+-        if self.recent_run_frame_timings.is_empty() {
+-            5
+-        } else {
+-            let frame_time = self.frame_time(1000.0);
+-            let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
+-                / self.recent_run_frame_timings.len() as f64;
+-            ((frame_time / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
+-        }
+-    }
+-
+     fn add_frame_timing(&mut self, elapsed: f64) {
+         self.recent_run_frame_timings.push_back(elapsed);
+         if self.recent_run_frame_timings.len() >= 10 {
+@@ -560,6 +543,7 @@ impl Player {
+         }
+ 
+         self.frame_accumulator += dt;
++        self.virtual_time_ms += dt.as_millis();
+         let frame_duration = self.frame_duration();
+ 
+         // Display refresh timestamps jitter by fractions of a millisecond, which would leave the
+@@ -572,7 +556,7 @@ impl Player {
+             }
+         };
+ 
+-        let max_frames_per_tick = self.max_frames_per_tick();
++        let max_frames_per_tick = 5u32;
+         let mut frame = 0;
+ 
+         while frame < max_frames_per_tick
+@@ -633,6 +617,45 @@ impl Player {
+             StreamManager::tick(context, dt);
+         });
+         self.audio.tick();
++
++        if let Some(interval) = self.gc_interval_ticks {
++            self.ticks_since_gc += 1;
++            if self.ticks_since_gc >= interval {
++                self.ticks_since_gc = 0;
++                self.gc_arena.borrow_mut().finish_cycle();
++            }
++        }
++    }
++
++    /// Class name, SWF and count of clips that run without being on stage. DEBUG ONLY.
++    pub fn debug_orphans(&mut self) -> Vec<(String, usize)> {
++        use crate::avm2::TObject as _;
++        let mut counts = std::collections::BTreeMap::<String, usize>::new();
++        self.mutate_with_update_context(|context| {
++            OrphanManager::each_orphan_obj(context, |orphan, _| {
++                let mut nodes = 0usize;
++                let mut pending = vec![orphan];
++                while let Some(o) = pending.pop() {
++                    nodes += 1;
++                    if let Some(c) = o.as_container() { pending.extend(c.iter_render_list()); }
++                }
++                let class = orphan.object2().map(|o| format!("{:?}", o.instance_class().name())).unwrap_or_default();
++                let frames = orphan.as_movie_clip().map(|m| (m.current_frame(), m.playing()));
++                let url = orphan.movie().url().rsplit('/').next().unwrap_or("").to_string();
++                let key = format!("{class} id={} {url} playing={:?}", orphan.id(), frames.map(|f| f.1));
++                *counts.entry(key.clone()).or_default() += 1;
++                *counts.entry(format!("NODES {key}")).or_default() += nodes;
++            });
++        });
++        let mut v: Vec<_> = counts.into_iter().collect();
++        v.sort_by_key(|x| std::cmp::Reverse(x.1));
++        v
++    }
++
++    /// Collects garbage only at fixed tick numbers; see `gc_interval_ticks`.
++    pub fn set_gc_interval(&mut self, ticks: Option<u32>) {
++        self.gc_interval_ticks = ticks;
++        self.ticks_since_gc = 0;
+     }
+ 
+     pub fn time_til_next_timer(&self) -> Option<f64> {
+@@ -2048,6 +2071,30 @@ impl Player {
+         self.render_impl::<true>();
+     }
+ 
++    /// Applies the state changes that normally happen while drawing a frame: `Event.RENDER`, pending
++    /// `scrollRect`s and pending text field auto-sizing. Scripts can observe all of them, so a peer
++    /// that skips drawing a frame must still apply them or its game drifts from the other one.
++    pub fn settle_before_render(&mut self) {
++        if self.enter_arena(|_, gc_root, _| gc_root.stage.invalidated()) {
++            self.update(|context| {
++                let stage = context.stage;
++                stage.broadcast_render(context);
++            });
++        }
++        self.mutate_with_update_context(|context| {
++            let mut pending: Vec<DisplayObject<'_>> = vec![context.stage.into()];
++            while let Some(object) = pending.pop() {
++                object.settle_before_render();
++                if let Some(container) = object.as_container() {
++                    pending.extend(container.iter_render_list());
++                }
++                if let Some(button) = object.as_avm2_button() {
++                    pending.extend(button.current_state_child());
++                }
++            }
++        });
++    }
++
+     /// Does everything `render` does, except drawing the frame itself.
+     ///
+     /// `Event.RENDER` is dispatched, the display list is updated (e.g. pending
+@@ -2265,6 +2312,72 @@ impl Player {
+ 
+     /// Runs the closure `f` with an `UpdateContext`.
+     /// This takes cares of populating the `UpdateContext` struct, avoiding borrow issues.
++    /// Digest of the simulated state: random sequence, virtual clock and the whole display tree.
++    ///
++    /// Two lockstep peers must agree on this value after every tick. It never touches the
++    /// renderer, so peers may skip rendering frames or use different GPUs.
++    pub fn sync_digest(&mut self) -> u64 {
++        self.sync_walk(None)
++    }
++
++    /// Everything `sync_digest` covers as text, one display object per line, to find what differs.
++    pub fn sync_dump(&mut self) -> String {
++        let mut text = String::new();
++        self.sync_walk(Some(&mut text));
++        text
++    }
++
++    fn sync_walk(&mut self, mut dump: Option<&mut String>) -> u64 {
++        fn mix(hash: &mut u64, value: u64) {
++            *hash = (*hash ^ value).wrapping_mul(0x0000_0100_0000_01b3);
++            *hash ^= *hash >> 29;
++        }
++        let mut hash = 0xcbf2_9ce4_8422_2325u64;
++        mix(&mut hash, self.virtual_time_ms.to_bits());
++        mix(&mut hash, self.frame_accumulator.as_millis().to_bits());
++        mix(&mut hash, self.frame_rate.to_bits());
++        self.mutate_with_update_context(|context| {
++            mix(&mut hash, u64::from(context.rng.state()));
++            if let Some(text) = &mut dump {
++                text.push_str(&format!("rng {:08x}\n", context.rng.state()));
++            }
++            let mut pending: Vec<DisplayObject<'_>> = vec![context.stage.into()];
++            while let Some(object) = pending.pop() {
++                let matrix = object.base().matrix();
++                mix(&mut hash, u64::from(object.id()));
++                mix(&mut hash, object.depth() as u64);
++                mix(&mut hash, u64::from(object.visible()));
++                for part in [matrix.a, matrix.b, matrix.c, matrix.d] {
++                    // `-0.0` and `0.0` place an object identically.
++                    mix(&mut hash, u64::from((part + 0.0).to_bits()));
++                }
++                mix(&mut hash, matrix.tx.get() as u64);
++                mix(&mut hash, matrix.ty.get() as u64);
++                if let Some(text) = &mut dump {
++                    text.push_str(&format!(
++                        "{} id={} depth={} visible={} frame={:?} {:?} parent={:?}\n",
++                        object.path(),
++                        object.id(),
++                        object.depth(),
++                        object.visible(),
++                        object.as_movie_clip().map(|clip| clip.current_frame()),
++                        matrix,
++                        object.parent().map(|parent| parent.id()),
++                    ));
++                }
++                if let Some(clip) = object.as_movie_clip() {
++                    mix(&mut hash, u64::from(clip.current_frame()));
++                }
++                if let Some(container) = object.as_container() {
++                    let before = pending.len();
++                    pending.extend(container.iter_render_list());
++                    mix(&mut hash, (pending.len() - before) as u64);
++                }
++            }
++        });
++        hash
++    }
++
+     pub fn mutate_with_update_context<F, R>(&mut self, f: F) -> R
+     where
+         F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+@@ -2336,6 +2449,7 @@ impl Player {
+                 avm2,
+                 external_interface,
+                 start_time: this.start_time,
++                virtual_now: this.start_time + Duration::from_micros((this.virtual_time_ms * 1000.0) as u64),
+                 update_start: Instant::now(),
+                 max_execution_duration: this.max_execution_duration,
+                 focus_tracker: stage.focus_tracker(),
+@@ -2422,7 +2536,9 @@ impl Player {
+         self.update_mouse_state(EnumSet::empty(), false, &mut false);
+ 
+         // GC
+-        self.gc_arena.borrow_mut().collect_debt();
++        if self.gc_interval_ticks.is_none() {
++            self.gc_arena.borrow_mut().collect_debt();
++        }
+ 
+         rval
+     }
+@@ -3097,6 +3213,9 @@ impl PlayerBuilder {
+                 frame_accumulator: FloatDuration::ZERO,
+                 recent_run_frame_timings: VecDeque::with_capacity(10),
+                 start_time: Instant::now(),
++                virtual_time_ms: 0.0,
++                gc_interval_ticks: None,
++                ticks_since_gc: 0,
+                 time_offset: 0,
+                 time_til_next_timer: None,
+                 max_execution_duration: self.max_execution_duration,
+diff --git a/render/Cargo.toml b/render/Cargo.toml
+index f20fa440..1046956e 100644
+--- a/render/Cargo.toml
++++ b/render/Cargo.toml
+@@ -12,6 +12,7 @@ version.workspace = true
+ workspace = true
+ 
+ [dependencies]
++libm = "0.2.16"
+ byteorder = { workspace = true }
+ clap = { workspace = true, optional = true }
+ enum-map = { workspace = true }
+diff --git a/render/src/matrix.rs b/render/src/matrix.rs
+index 5475d6ef..0e7f5d32 100644
+--- a/render/src/matrix.rs
++++ b/render/src/matrix.rs
+@@ -74,11 +74,11 @@ impl Matrix {
+ 
+     pub fn rotate(angle: f32) -> Self {
+         Self {
+-            a: angle.cos(),
+-            c: -angle.sin(),
++            a: libm::cosf(angle),
++            c: -libm::sinf(angle),
+             tx: Twips::ZERO,
+-            b: angle.sin(),
+-            d: angle.cos(),
++            b: libm::sinf(angle),
++            d: libm::cosf(angle),
+             ty: Twips::ZERO,
+         }
+     }
+@@ -113,11 +113,11 @@ impl Matrix {
+         translate_y: Twips,
+     ) -> Self {
+         Self {
+-            a: rotation.cos() * scale_x,
+-            c: -rotation.sin() * scale_x,
++            a: libm::cosf(rotation) * scale_x,
++            c: -libm::sinf(rotation) * scale_x,
+             tx: translate_x,
+-            b: rotation.sin() * scale_y,
+-            d: rotation.cos() * scale_y,
++            b: libm::sinf(rotation) * scale_y,
++            d: libm::cosf(rotation) * scale_y,
+             ty: translate_y,
+         }
+     }
+diff --git a/render/src/shape_utils.rs b/render/src/shape_utils.rs
+index 2e12258b..a4021545 100644
+--- a/render/src/shape_utils.rs
++++ b/render/src/shape_utils.rs
+@@ -1189,11 +1189,11 @@ fn solve_cubic(a: f64, b: f64, c: f64, d: f64) -> SmallVec<[f64; 3]> {
+ 
+     // The discriminant determines the number of real roots.
+     if disc > 0.0 {
+-        let theta = f64::acos(q / (p * f64::sqrt(p)));
++        let theta = libm::acos(q / (p * f64::sqrt(p)));
+         let r = 2.0 * f64::sqrt(p);
+-        let t0 = r * f64::cos(theta / 3.0) - offset;
+-        let t1 = r * f64::cos((theta + 2.0 * std::f64::consts::PI) / 3.0) - offset;
+-        let t2 = r * f64::cos((theta + 4.0 * std::f64::consts::PI) / 3.0) - offset;
++        let t0 = r * libm::cos(theta / 3.0) - offset;
++        let t1 = r * libm::cos((theta + 2.0 * std::f64::consts::PI) / 3.0) - offset;
++        let t2 = r * libm::cos((theta + 4.0 * std::f64::consts::PI) / 3.0) - offset;
+         roots.extend([t0, t1, t2]);
+     } else {
+         let gamma1 = f64::cbrt(q + f64::sqrt(-disc));

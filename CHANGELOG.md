@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-25
+
+### Added
+- Lockstep online play: both computers run the game and exchange only inputs, with an input delay that follows the connection during the match and a state comparison every second.
+- Direct-only mode (`LAN / Tailscale`) and optional custom `iroh-relay` URL under `F1 → Settings` (guests automatically detect relay-free room tickets).
+- Tailscale/LAN readiness status in the room waiting screen, an in-app `Direct / Tailscale` setup guide (`F1 → Guide`), [`docs/TAILSCALE_SETUP.md`](docs/TAILSCALE_SETUP.md), and a `(Direct)` / `(Relay)` route indicator on the `F2` HUD.
+- The status line counts pauses and names their cause: the connection, this computer or the other one.
+- Room menu with steps for inviting and joining, invitations that can be pasted whole, a first-run tour, and a guide that explains how online play works.
+- Rematch in the same room, gamepad support, and a room menu that works without a mouse.
+- Vietnamese interface. `--mute`.
+
+### Changed
+- **Both players now need their own copy of the same `game.swf`.** The protocol is not compatible with 0.1.x.
+- Ruffle is built from a pinned revision with local patches; run `scripts/setup-ruffle.sh` before building.
+
+### Removed
+- Video streaming from host to guest, sending the game file to a guest, and automatic download of `game.swf`.
+
+### Fixed
+- Public IPv4 NAT address discovery on IPv6-enabled ISPs (previously skipped IPv4 discovery when a global IPv6 address existed, and lost discovered public IPv4 after removing temporary far relays).
+- Low-latency QUIC transport tuning (bounded datagram send buffer, 40 ms initial RTT, 2s keep-alive, no reliable-stream fallback spikes when datagrams are supported) and waiting up to 4 seconds for `Relayed → Direct` upgrade before locking initial match delay.
+- Players who cannot connect directly now go through the nearest relay instead of one on another continent.
+- Games no longer slow down over a long session (Ruffle kept every clip whose method had been bound).
+- The game keeps running when its window is covered.
+
 ## [0.1.1] - 2026-12-17
 
 ### Fixed

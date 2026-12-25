@@ -1,12 +1,13 @@
 use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bvn_protocol::BvnInputMask;
 use chrono::{DateTime, FixedOffset, TimeZone};
-use ruffle_core::backend::audio::{AudioBackend, NullAudioBackend};
+use ruffle_core::backend::audio::NullAudioBackend;
+use ruffle_core::backend::ui::FontDefinition;
 use ruffle_core::backend::locale::DeterministicLocaleBackend;
 use ruffle_core::backend::storage::{MemoryStorageBackend, StorageBackend};
 use ruffle_core::config::Letterbox;
@@ -15,7 +16,8 @@ use ruffle_core::events::{
 };
 use ruffle_core::swf::Color;
 use ruffle_core::tag_utils::SwfMovieData;
-use ruffle_core::{FloatDuration, Player, PlayerBuilder, TickMode};
+use ruffle_core::font::{DefaultFont, FontFileData};
+use ruffle_core::{FloatDuration, LoadBehavior, Player, PlayerBuilder, TickMode};
 use ruffle_frontend_utils::backends::storage::DiskStorageBackend;
 use ruffle_render::backend::null::NullRenderer;
 use ruffle_render::backend::{
@@ -34,14 +36,18 @@ use ruffle_render::shape_utils::DistilledShape;
 use ruffle_render_wgpu::backend::WgpuRenderBackend;
 use ruffle_render_wgpu::descriptors::Descriptors;
 use ruffle_render_wgpu::target::{RenderTarget, RenderTargetFrame};
-use ruffle_render_wgpu::utils::{BufferDimensions, capture_image};
+use ruffle_render_wgpu::utils::BufferDimensions;
 use ruffle_render_wgpu::wgpu;
 use serde::{Deserialize, Serialize};
 
+use crate::sync_audio::SyncAudioBackend;
 use crate::input::{InputRemapper, KeyBindingSet, KeyEventDiff, LogicalKey};
 use crate::{GameRuntime, RuntimeError, RuntimeMode};
 
 const FIXED_FRAME_MS: f64 = 1000.0 / 60.0;
+/// A full collection takes tens of milliseconds, while waiting longer lets removed clips pile up
+/// and slow every tick. Both peers must use the same value.
+const GC_INTERVAL_TICKS: u32 = 600;
 
 /// Flash vector/filter rendering quality exposed cleanly outside Ruffle types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -89,6 +95,61 @@ impl RenderTargetFrame for SharedTextureFrame {
     }
 }
 
+const READBACK_SLOTS: usize = 2;
+const SLOT_IDLE: u8 = 0;
+const SLOT_IN_FLIGHT: u8 = 1;
+const SLOT_READY: u8 = 2;
+const SLOT_FAILED: u8 = 3;
+
+#[derive(Debug)]
+struct AsyncReadbackSlot {
+    buffer: wgpu::Buffer,
+    dims: BufferDimensions,
+    width: u16,
+    height: u16,
+    state: Arc<AtomicU8>,
+}
+
+#[derive(Debug)]
+struct AsyncReadbackRing {
+    slots: Vec<AsyncReadbackSlot>,
+    next_slot: usize,
+    width: u32,
+    height: u32,
+}
+
+impl AsyncReadbackRing {
+    fn new(device: &wgpu::Device, width: u32, height: u32, format: wgpu::TextureFormat) -> Self {
+        let dims = BufferDimensions::new(width as usize, height as usize, format);
+        let mut slots = Vec::with_capacity(READBACK_SLOTS);
+        for i in 0..READBACK_SLOTS {
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if i == 0 {
+                    "bvn-stream-readback-0"
+                } else {
+                    "bvn-stream-readback-1"
+                }),
+                size: dims.size(),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            slots.push(AsyncReadbackSlot {
+                buffer,
+                dims: BufferDimensions::new(width as usize, height as usize, format),
+                width: width as u16,
+                height: height as u16,
+                state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+            });
+        }
+        Self {
+            slots,
+            next_slot: 0,
+            width,
+            height,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SharedTextureTarget {
     texture: wgpu::Texture,
@@ -96,7 +157,7 @@ struct SharedTextureTarget {
     format: wgpu::TextureFormat,
     shared: SharedTexture,
     capture_tx: SharedCaptureSlot,
-    readback: Mutex<Option<(wgpu::Buffer, BufferDimensions)>>,
+    readback: Mutex<Option<AsyncReadbackRing>>,
 }
 
 impl SharedTextureTarget {
@@ -206,48 +267,81 @@ impl RenderTarget for SharedTextureTarget {
         if let Ok(mut rb_guard) = self.readback.lock() {
             let needs_alloc = rb_guard
                 .as_ref()
-                .is_none_or(|(_, d)| d.width != w as usize || d.height != h as usize);
+                .is_none_or(|ring| ring.width != w || ring.height != h);
             if needs_alloc {
-                let dims = BufferDimensions::new(w as usize, h as usize, self.format);
-                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("bvn-stream-readback"),
-                    size: dims.size(),
-                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                    mapped_at_creation: false,
-                });
-                *rb_guard = Some((buffer, dims));
+                *rb_guard = Some(AsyncReadbackRing::new(device, w, h, self.format));
             }
-            if let Some((buffer, dims)) = rb_guard.as_ref() {
-                let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("bvn-stream-copy"),
-                });
-                encoder.copy_texture_to_buffer(
-                    wgpu::TexelCopyTextureInfo {
-                        texture: &self.texture,
-                        mip_level: 0,
-                        origin: wgpu::Origin3d::ZERO,
-                        aspect: wgpu::TextureAspect::All,
-                    },
-                    wgpu::TexelCopyBufferInfo {
-                        buffer,
-                        layout: wgpu::TexelCopyBufferLayout {
-                            offset: 0,
-                            bytes_per_row: Some(dims.padded_bytes_per_row),
-                            rows_per_image: None,
-                        },
-                    },
-                    self.size,
-                );
-                let index = queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())));
-                let rgba = capture_image(device, buffer, dims, Some(index.clone()), |mapped, _| {
-                    let mut bytes = Vec::with_capacity(dims.height * dims.unpadded_bytes_per_row);
-                    for chunk in mapped.chunks(dims.padded_bytes_per_row as usize) {
-                        bytes.extend_from_slice(&chunk[..dims.unpadded_bytes_per_row]);
+            if let Some(ring) = rb_guard.as_mut() {
+                // Advance completed async map callbacks without blocking the main thread.
+                let _ = device.poll(wgpu::PollType::Poll);
+
+                // Harvest any finished readback slot first so the encoder receives the freshest copy.
+                for slot in &ring.slots {
+                    let st = slot.state.load(Ordering::Acquire);
+                    if st == SLOT_READY {
+                        if let Ok(mapped) = slot.buffer.slice(..).get_mapped_range() {
+                            let row_len = slot.dims.unpadded_bytes_per_row;
+                            let stride = slot.dims.padded_bytes_per_row as usize;
+                            let mut rgba = Vec::with_capacity(slot.dims.height * row_len);
+                            for chunk in mapped.chunks(stride) {
+                                rgba.extend_from_slice(&chunk[..row_len]);
+                            }
+                            drop(mapped);
+                            slot.buffer.unmap();
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                            let _ = tx.try_send((rgba, slot.width, slot.height));
+                        } else {
+                            slot.buffer.unmap();
+                            slot.state.store(SLOT_IDLE, Ordering::Release);
+                        }
+                    } else if st == SLOT_FAILED {
+                        slot.state.store(SLOT_IDLE, Ordering::Release);
                     }
-                    bytes
-                });
-                let _ = tx.try_send((rgba, w as u16, h as u16));
-                return index;
+                }
+
+                // Queue the current frame into an idle readback slot; skip if both are still in flight.
+                let slot_count = ring.slots.len();
+                let mut chosen = None;
+                for offset in 0..slot_count {
+                    let idx = (ring.next_slot + offset) % slot_count;
+                    if ring.slots[idx].state.load(Ordering::Acquire) == SLOT_IDLE {
+                        chosen = Some(idx);
+                        break;
+                    }
+                }
+
+                if let Some(idx) = chosen {
+                    let slot = &ring.slots[idx];
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("bvn-stream-copy"),
+                    });
+                    encoder.copy_texture_to_buffer(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &self.texture,
+                            mip_level: 0,
+                            origin: wgpu::Origin3d::ZERO,
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        wgpu::TexelCopyBufferInfo {
+                            buffer: &slot.buffer,
+                            layout: wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(slot.dims.padded_bytes_per_row),
+                                rows_per_image: None,
+                            },
+                        },
+                        self.size,
+                    );
+                    let index = queue.submit(command_buffers.into_iter().chain(Some(encoder.finish())));
+                    slot.state.store(SLOT_IN_FLIGHT, Ordering::Release);
+                    let flag = Arc::clone(&slot.state);
+                    slot.buffer.slice(..).map_async(wgpu::MapMode::Read, move |res| {
+                        let next = if res.is_ok() { SLOT_READY } else { SLOT_FAILED };
+                        flag.store(next, Ordering::Release);
+                    });
+                    ring.next_slot = (idx + 1) % slot_count;
+                    return index;
+                }
             }
         }
 
@@ -506,7 +600,6 @@ enum BackendKind {
         descriptors: Arc<Descriptors>,
         shared_target: SharedTexture,
         capture_tx: SharedCaptureSlot,
-        audio_factory: Box<dyn Fn() -> Box<dyn AudioBackend> + Send>,
     },
 }
 
@@ -525,6 +618,7 @@ pub struct RuffleRuntime {
     rendered_once: bool,
     tick_count: u64,
     offline_storage_dir: Option<PathBuf>,
+    online: bool,
 }
 
 impl RuffleRuntime {
@@ -542,19 +636,16 @@ impl RuffleRuntime {
             rendered_once: false,
             tick_count: 0,
             offline_storage_dir: None,
+            online: false,
         }
     }
 
-    pub fn new_wgpu<F>(
+    pub fn new_wgpu(
         descriptors: Arc<Descriptors>,
         viewport_w: u32,
         viewport_h: u32,
         offline_storage_dir: Option<PathBuf>,
-        audio_factory: F,
-    ) -> Result<Self, RuntimeError>
-    where
-        F: Fn() -> Box<dyn AudioBackend> + Send + 'static,
-    {
+    ) -> Result<Self, RuntimeError> {
         let w = viewport_w.max(1);
         let h = viewport_h.max(1);
         let capture_tx: SharedCaptureSlot = Arc::new(Mutex::new(None));
@@ -568,7 +659,6 @@ impl RuffleRuntime {
                 descriptors,
                 shared_target,
                 capture_tx,
-                audio_factory: Box::new(audio_factory),
             },
             player: None,
             swf_bytes: None,
@@ -578,6 +668,7 @@ impl RuffleRuntime {
             rendered_once: false,
             tick_count: 0,
             offline_storage_dir,
+            online: false,
         })
     }
 
@@ -608,6 +699,10 @@ impl RuffleRuntime {
                 scale_factor: 1.0,
             });
         }
+    }
+
+    pub fn stage_size(&self) -> (u32, u32) {
+        (self.viewport_w, self.viewport_h)
     }
 
     /// Renders a Ruffle frame only on initial display or when Flash invalidated the stage
@@ -678,6 +773,9 @@ impl RuffleRuntime {
     }
 
     pub fn send_mouse_move(&mut self, x: f64, y: f64) {
+        if self.online {
+            return; // The peer cannot see our pointer; the mouse would desync the match.
+        }
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
@@ -692,6 +790,9 @@ impl RuffleRuntime {
         button: ruffle_core::events::MouseButton,
         pressed: bool,
     ) {
+        if self.online {
+            return;
+        }
         if let Some(player) = &self.player
             && let Ok(mut guard) = player.lock()
         {
@@ -715,6 +816,8 @@ impl RuffleRuntime {
             .with_letterbox(Letterbox::On)
             .with_default_font(true)
             .with_autoplay(true)
+            // Streaming loads as much per frame as the clock allows, which differs between computers.
+            .with_load_behavior(LoadBehavior::Blocking)
             .with_max_execution_duration(std::time::Duration::MAX);
 
         match &self.backend_kind {
@@ -733,7 +836,6 @@ impl RuffleRuntime {
                 descriptors,
                 shared_target,
                 capture_tx,
-                audio_factory,
             } => {
                 let next_gen = shared_target
                     .lock()
@@ -762,7 +864,7 @@ impl RuffleRuntime {
                     .map_err(|e| RuntimeError::Renderer(e.to_string()))?;
                 builder = builder
                     .with_renderer(wgpu_backend)
-                    .with_boxed_audio(audio_factory());
+                    .with_audio(SyncAudioBackend::open_default());
             }
         }
 
@@ -785,7 +887,13 @@ impl RuffleRuntime {
         }
 
         let player = builder.build();
+        if let Ok(mut guard) = player.lock()
+        {
+            guard.set_gc_interval(Some(GC_INTERVAL_TICKS));
+            register_fonts(&mut guard);
+        }
         self.player = Some(player);
+        self.online = matches!(mode, RuntimeMode::Online { .. });
         self.tick_count = 0;
         self.last_digest.store(0, Ordering::Relaxed);
         self.digest_tick.store(u64::MAX, Ordering::Relaxed);
@@ -837,6 +945,8 @@ impl GameRuntime for RuffleRuntime {
         };
         if let Ok(mut guard) = player.lock() {
             guard.tick(FloatDuration::from_millis(FIXED_FRAME_MS));
+            // Whether this frame gets drawn is up to the display and must not affect the game.
+            guard.settle_before_render();
             if matches!(self.backend_kind, BackendKind::Headless) {
                 guard.render();
                 self.digest_tick
@@ -847,7 +957,10 @@ impl GameRuntime for RuffleRuntime {
     }
 
     fn state_digest(&self) -> u64 {
-        self.raw_frame_digest() ^ self.tick_count.rotate_left(17)
+        self.player
+            .as_ref()
+            .and_then(|player| player.lock().ok().map(|mut guard| guard.sync_digest()))
+            .unwrap_or(0)
     }
 
     fn release_all_inputs(&mut self) {
@@ -855,12 +968,37 @@ impl GameRuntime for RuffleRuntime {
         self.apply_diffs(diffs);
     }
 
-    fn enable_frame_capture(&self, tx: Option<FrameCaptureSender>) {
-        RuffleRuntime::enable_frame_capture(self, tx);
-    }
-
     fn set_quality(&mut self, quality: RenderQuality) {
         RuffleRuntime::set_quality(self, quality);
+    }
+
+    fn set_viewport_size(&mut self, width: u32, height: u32) {
+        RuffleRuntime::set_viewport_size(self, width, height);
+    }
+}
+
+/// Some of the game's text is Chinese and uses device fonts. Text metrics are visible to scripts, so
+/// every peer must use this font rather than whatever its system has installed.
+fn register_fonts(player: &mut Player) {
+    const NAME: &str = "Noto Sans CJK SC";
+    player.register_device_font(FontDefinition::FontFile {
+        name: NAME.into(),
+        is_bold: false,
+        is_italic: false,
+        data: FontFileData::new(
+            include_bytes!("../assets/NotoSansSC-subset.otf").as_slice(),
+        ),
+        index: 0,
+    });
+    for font in [
+        DefaultFont::Sans,
+        DefaultFont::Serif,
+        DefaultFont::Typewriter,
+        DefaultFont::JapaneseGothic,
+        DefaultFont::JapaneseGothicMono,
+        DefaultFont::JapaneseMincho,
+    ] {
+        player.set_default_font(font, vec!["Noto Sans".into(), NAME.into()]);
     }
 }
 

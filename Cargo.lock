@@ -271,7 +271,6 @@ checksum = "175571dd1d178ced59193a6fc02dde1b972eb0bc56c892cde9beeceac5bf0f6b"
 [[package]]
 name = "asc"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "anyhow",
 ]
@@ -635,7 +634,6 @@ dependencies = [
 [[package]]
 name = "build_playerglobal"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "asc",
  "clap",
@@ -656,7 +654,7 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "bvn-app"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -669,10 +667,9 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
- "reqwest",
+ "gilrs",
  "rfd",
  "ruffle_core",
- "ruffle_frontend_utils",
  "ruffle_render_wgpu",
  "serde",
  "tempfile",
@@ -687,13 +684,11 @@ dependencies = [
 
 [[package]]
 name = "bvn-net"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
- "blake3",
  "bvn-protocol",
  "iroh",
  "iroh-tickets",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -701,7 +696,7 @@ dependencies = [
 
 [[package]]
 name = "bvn-protocol"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "serde",
@@ -710,23 +705,24 @@ dependencies = [
 
 [[package]]
 name = "bvn-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bvn-protocol",
  "chrono",
  "cpal",
  "crossbeam-channel",
- "jpeg-encoder",
  "ruffle_core",
  "ruffle_frontend_utils",
  "ruffle_render",
  "ruffle_render_wgpu",
  "serde",
+ "slotmap",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "wgpu",
- "zune-jpeg",
 ]
 
 [[package]]
@@ -2116,7 +2112,6 @@ dependencies = [
 [[package]]
 name = "flv-rs"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "bitflags 2.13.2",
  "thiserror 2.0.21",
@@ -2418,6 +2413,40 @@ checksum = "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159"
 dependencies = [
  "color_quant",
  "weezl",
+]
+
+[[package]]
+name = "gilrs"
+version = "0.11.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "902fb00d3f6398e635be22e5c837b303c501835cca7ac11a47bba138f7aafdd8"
+dependencies = [
+ "fnv",
+ "gilrs-core",
+ "log",
+ "uuid",
+ "vec_map",
+]
+
+[[package]]
+name = "gilrs-core"
+version = "0.6.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc7f0ce6237abcc0523f2a5502b1e3fe5802daaae47ac14e166fe49551301ea9"
+dependencies = [
+ "inotify",
+ "js-sys",
+ "libc",
+ "libudev-sys",
+ "log",
+ "nix 0.31.4",
+ "objc2-core-foundation",
+ "objc2-io-kit",
+ "uuid",
+ "vec_map",
+ "wasm-bindgen",
+ "web-sys",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -2994,6 +3023,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "inotify"
+version = "0.11.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
+dependencies = [
+ "bitflags 2.13.2",
+ "inotify-sys",
+ "libc",
+]
+
+[[package]]
+name = "inotify-sys"
+version = "0.1.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "inout"
 version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3324,12 +3373,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "jpeg-encoder"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
-
-[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3428,6 +3471,16 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "libudev-sys"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c8469b4a23b962c1396b9b451dda50ef5b283e8dd309d69033475fa9b334324"
+dependencies = [
+ "libc",
+ "pkg-config",
 ]
 
 [[package]]
@@ -3835,7 +3888,6 @@ dependencies = [
 [[package]]
 name = "naga-agal"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "bitflags 2.13.2",
  "naga",
@@ -3846,7 +3898,6 @@ dependencies = [
 [[package]]
 name = "naga-pixelbender"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "anyhow",
  "naga",
@@ -4028,6 +4079,18 @@ dependencies = [
  "windows 0.62.2",
  "windows-result 0.4.1",
  "wmi",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]
@@ -4419,6 +4482,17 @@ checksum = "e3e0adef53c21f888deb4fa59fc59f7eb17404926ee8a6f59f5df0fd7f9f3272"
 dependencies = [
  "bitflags 2.13.2",
  "objc2 0.6.5",
+ "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "bitflags 2.13.2",
+ "libc",
  "objc2-core-foundation",
 ]
 
@@ -4825,7 +4899,6 @@ dependencies = [
 [[package]]
 name = "pixel_bender"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "byteorder",
  "num-derive",
@@ -5418,7 +5491,6 @@ dependencies = [
 [[package]]
 name = "ruffle_common"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "fnv",
  "gc-arena",
@@ -5436,7 +5508,6 @@ dependencies = [
 [[package]]
 name = "ruffle_core"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -5463,6 +5534,7 @@ dependencies = [
  "image",
  "indexmap",
  "itertools",
+ "libm",
  "lzma-rs",
  "memchr",
  "naga-agal",
@@ -5499,19 +5571,14 @@ dependencies = [
 [[package]]
 name = "ruffle_frontend_utils"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "async-channel",
- "async-io",
- "bytemuck",
- "cpal",
  "futures-lite",
  "reqwest",
  "ruffle_common",
  "ruffle_core",
  "ruffle_render",
  "thiserror 2.0.21",
- "tokio",
  "toml_edit",
  "tracing",
  "url",
@@ -5522,7 +5589,6 @@ dependencies = [
 [[package]]
 name = "ruffle_macros"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5532,7 +5598,6 @@ dependencies = [
 [[package]]
 name = "ruffle_render"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "byteorder",
  "enum-map",
@@ -5541,6 +5606,7 @@ dependencies = [
  "guillotiere",
  "h263-rs-yuv",
  "indexmap",
+ "libm",
  "lyon",
  "lyon_geom",
  "naga-agal",
@@ -5560,7 +5626,6 @@ dependencies = [
 [[package]]
 name = "ruffle_render_wgpu"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "bytemuck",
  "enum-map",
@@ -5584,7 +5649,6 @@ dependencies = [
 [[package]]
 name = "ruffle_video"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "ruffle_render",
  "slotmap",
@@ -5595,7 +5659,6 @@ dependencies = [
 [[package]]
 name = "ruffle_wstr"
 version = "0.8.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 
 [[package]]
 name = "rustc-hash"
@@ -6286,7 +6349,6 @@ dependencies = [
 [[package]]
 name = "swf"
 version = "0.5.0"
-source = "git+https://github.com/ruffle-rs/ruffle.git?rev=1ca47167315deb09c2305a52a74268f427124b2d#1ca47167315deb09c2305a52a74268f427124b2d"
 dependencies = [
  "bitflags 2.13.2",
  "bitter",
@@ -7071,6 +7133,12 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vec_map"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 
 [[package]]
 name = "vello_common"
@@ -8389,7 +8457,7 @@ dependencies = [
  "indexmap",
  "libc",
  "memchr",
- "nix",
+ "nix 0.32.0",
  "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
