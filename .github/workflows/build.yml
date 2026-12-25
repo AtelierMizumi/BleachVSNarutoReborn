@@ -45,6 +45,28 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/install.sh
 
+      - name: Test the Windows installer (PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tokens = $null
+          $errors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/install.ps1"),
+            [ref]$tokens,
+            [ref]$errors
+          ) | Out-Null
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+          & .\scripts\install.ps1 -DryRun -Version v0.2.0
+          & .\scripts\install.ps1 -Uninstall -DryRun
+          $env:BVN_DRY_RUN = "1"
+          $env:BVN_VERSION = "v0.2.0"
+          Invoke-Expression (Get-Content -Raw -LiteralPath "scripts/install.ps1")
+
       - name: Run workspace tests
         env:
           BVN_SKIP_SWF_TEST: "1"
