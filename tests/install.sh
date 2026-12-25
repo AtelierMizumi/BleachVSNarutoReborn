@@ -60,6 +60,7 @@ run arch cachyos
 check "installs without a game file" test "$STATUS" -eq 0
 check "cachyos uses pacman without prompting" grep -q '^pacman -S --needed --noconfirm' "$LOG"
 check "arch never refreshes the database alone" bash -c '! grep -q "pacman -Sy" "$1"' _ "$LOG"
+check "arch does not request zlib (conflicts with zlib-ng-compat)" bash -c '! grep -Eq "^pacman .* zlib( |$)" "$1"' _ "$LOG"
 check "says how to add the game later" grep -q -- '--swf' "$H/out.log"
 
 mkdir -p "$ROOT/found/Downloads"

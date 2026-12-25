@@ -246,7 +246,7 @@ install_linux_deps() {
     *" arch "*)
       run_cmd "${sudo[@]}" pacman -S --needed --noconfirm \
         curl alsa-lib vulkan-icd-loader libxkbcommon libxkbcommon-x11 wayland \
-        libx11 libxcursor libxi libxrandr zlib brotli zstd openssl-3 </dev/null \
+        libx11 libxcursor libxi libxrandr brotli zstd openssl-3 </dev/null \
         || die "pacman failed. Update the system with 'sudo pacman -Syu', then run this again."
       ;;
     *" debian "* | *" ubuntu "*)
